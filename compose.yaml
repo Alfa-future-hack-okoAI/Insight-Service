@@ -1,0 +1,47 @@
+services:
+  insight-db:
+    image: postgres:16.14
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-insight}
+      POSTGRES_USER: ${POSTGRES_USER:-insight}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the local .env file}
+    volumes:
+      - insight-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  insight-service:
+    image: alfa-oko/insight-service:local
+    build: .
+    environment:
+      LISTEN_ADDR: ${LISTEN_ADDR:-:8082}
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in the local .env file}
+      BI_URL: ${BI_URL:?Set BI_URL in the local .env file}
+      ML_URL: ${ML_URL:?Set ML_URL in the local .env file}
+      MAX_JSON_BYTES: ${MAX_JSON_BYTES:-8388608}
+      MAX_HISTORY_BYTES: ${MAX_HISTORY_BYTES:-25165824}
+      DB_MIN_CONNS: ${DB_MIN_CONNS:-1}
+      DB_MAX_CONNS: ${DB_MAX_CONNS:-10}
+      DB_TIMEOUT: ${DB_TIMEOUT:-3s}
+      HTTP_TIMEOUT: ${HTTP_TIMEOUT:-5s}
+      ML_TIMEOUT: ${ML_TIMEOUT:-180s}
+    depends_on:
+      insight-db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8082:8082"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  insight-data:
