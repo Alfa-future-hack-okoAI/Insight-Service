@@ -117,7 +117,7 @@ These are preflight checks, not an atomic snapshot with the ML call. The respons
 
 `POST /v1/cards/{card_id}/reanalyze` requires `company_id` (UUID) and a positive BI `revision`; `context_version` and `instruction` are optional. The instruction must contain 1–4000 UTF-8 bytes when provided. The route performs the same BI authorization, card validation, and current ML context/card checks as chat.
 
-Insight calls the existing ML `POST /v1/cards/{native_card_id}/rebuild` route. It verifies the returned card ID, company ID, version increase, and current context, then returns the native card with provenance. Reanalysis does not change the BI revision or synchronize the rebuilt card back to BI. Until BI has a matching card version, a later BI-backed request can return `409` for the stale reference.
+Insight calls the existing ML `POST /v1/cards/{native_card_id}/rebuild` route. It verifies the returned card ID, company ID, version increase, and current context. Insight requests a BI presentation refresh after a reanalysis or a chat response that changes a card, company context, or display profile. The response includes `presentation_sync` with `synced` or `pending`. If the refresh is pending, the client can refresh the BI presentation and read the current BI revision without repeating the ML mutation.
 
 The current adapter targets the Account-UUID integration baseline: BI `dev` `61ce33967a5f648241e6b2a884bbe40053e55b53` and ML `dev` `78619631103fc668a982c78e2a3ab540e2dd2c84`. A different ML company identity origin is rejected with `409`; Insight does not guess `U_*` identifiers or claim support for other import modes.
 

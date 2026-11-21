@@ -171,7 +171,12 @@ func (s *Service) Chat(ctx context.Context, auth *Authorization, request ChatReq
 	if err != nil {
 		return unknownOutcome()
 	}
-	payload["provenance"], _ = json.Marshal(makeProvenance(auth, state, nil, nil, nil))
+	provenance := makeProvenance(auth, state, nil, nil)
+	if hasPresentationChange(payload) {
+		provenance.BISyncStatus = s.refreshPresentation(ctx, auth, requestID)
+		payload["presentation_sync"], _ = json.Marshal(provenance.BISyncStatus)
+	}
+	payload["provenance"], _ = json.Marshal(provenance)
 	return Result{Value: payload, Cache: true}
 }
 
@@ -215,9 +220,36 @@ func (s *Service) Reanalyze(ctx context.Context, auth *Authorization, cardID str
 	if !okContext || postExternal != state.companyExternalID || postVersion != state.mlContextVersion {
 		return unknownOutcome()
 	}
-	unchanged := true
-	prov := makeProvenance(auth, state, state.mlCardVersion, &returnedVersion, &unchanged)
-	return Result{Value: map[string]any{"card": json.RawMessage(cardJSON), "provenance": prov}, Cache: true}
+	prov := makeProvenance(auth, state, state.mlCardVersion, &returnedVersion)
+	prov.BISyncStatus = s.refreshPresentation(ctx, auth, requestID)
+	if prov.BISyncStatus == "not_requested" {
+		unchanged := true
+		prov.BIRevisionUnchanged = &unchanged
+	}
+	return Result{Value: map[string]any{
+		"card": json.RawMessage(cardJSON), "provenance": prov,
+		"presentation_sync": prov.BISyncStatus,
+	}, Cache: true}
+}
+
+func hasPresentationChange(payload map[string]json.RawMessage) bool {
+	for _, field := range []string{"profile", "card", "company"} {
+		if value := payload[field]; len(value) != 0 && !isNullJSON(value) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) refreshPresentation(ctx context.Context, auth *Authorization, requestID string) string {
+	refresher, ok := s.bi.(bi.PresentationRefresher)
+	if !ok {
+		return "not_requested"
+	}
+	if refresher.RefreshPresentation(ctx, auth.token, auth.CompanyID, requestID) != nil {
+		return "pending"
+	}
+	return "synced"
 }
 
 func ValidateChatRequest(request ChatRequest) *Failure {
@@ -458,7 +490,7 @@ func validEffectiveContextVersion(value, baseVersion string) bool {
 	return err == nil && version > 0 && strconv.FormatInt(version, 10) == versionText
 }
 
-func makeProvenance(auth *Authorization, state *preflight, before, after *int64, unchanged *bool) provenance {
+func makeProvenance(auth *Authorization, state *preflight, before, after *int64) provenance {
 	var nativeVersion *int64
 	if after == nil {
 		nativeVersion = state.mlCardVersion
@@ -476,7 +508,6 @@ func makeProvenance(auth *Authorization, state *preflight, before, after *int64,
 		CheckedAt:               time.Now().UTC().Format(time.RFC3339Nano),
 		ExactSnapshotGuaranteed: false,
 		BISyncStatus:            "not_requested",
-		BIRevisionUnchanged:     unchanged,
 	}
 }
 

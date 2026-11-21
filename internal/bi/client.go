@@ -37,6 +37,10 @@ type Reader interface {
 	Ready(context.Context, string) error
 }
 
+type PresentationRefresher interface {
+	RefreshPresentation(context.Context, string, string, string) error
+}
+
 type Client struct {
 	baseURL  *url.URL
 	http     *http.Client
@@ -123,6 +127,26 @@ func (c *Client) Card(ctx context.Context, token, cardID string, revision *int64
 
 func (c *Client) CompanyContext(ctx context.Context, token, companyID, contextVersion, requestID string) (json.RawMessage, error) {
 	return c.getJSON(ctx, token, []string{"v1", "companies", companyID, "contexts", contextVersion}, nil, requestID)
+}
+
+func (c *Client) RefreshPresentation(ctx context.Context, token, companyID, requestID string) error {
+	path := strings.TrimRight(c.baseURL.String(), "/") + "/v1/companies/" + url.PathEscape(companyID) + "/presentation/refresh"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, path, nil)
+	if err != nil {
+		return &UpstreamError{Kind: ErrorNetwork}
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-Request-ID", requestID)
+	res, err := c.http.Do(req)
+	if err != nil {
+		return &UpstreamError{Kind: ErrorNetwork}
+	}
+	defer res.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
+	if res.StatusCode != http.StatusNoContent {
+		return &UpstreamError{Kind: ErrorHTTP, StatusCode: res.StatusCode}
+	}
+	return nil
 }
 
 func (c *Client) Ready(ctx context.Context, requestID string) error {
