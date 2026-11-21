@@ -96,6 +96,8 @@ type preflight struct {
 	biRevision         *int
 	biCardID           *string
 	mlContextVersion   string
+	mlCompanyID        string
+	mlProfileID        string
 	mlCardVersion      *int64
 	mlCardID           *string
 	mlCardEventID      *string
@@ -155,8 +157,9 @@ func (s *Service) Chat(ctx context.Context, auth *Authorization, request ChatReq
 	}
 	contextCardID := state.mlCardID
 	response, err := s.ml.Chat(ctx, ml.ChatRequest{
-		CompanyID:     auth.CompanyID,
+		CompanyID:     state.mlCompanyID,
 		UserID:        auth.UserID,
+		ProfileID:     state.mlProfileID,
 		Role:          auth.Role,
 		Message:       request.Message,
 		ContextCardID: contextCardID,
@@ -207,12 +210,12 @@ func (s *Service) Reanalyze(ctx context.Context, auth *Authorization, cardID str
 	returnedEvent, okEvent := stringField(returnedCard, "event_id")
 	returnedVersion, okVersion := intField(returnedCard, "version")
 	returnedContext, okContext := stringField(returnedCard, "context_version")
-	if !okID || returnedID != *state.mlCardID || !okCompany || returnedCompany != auth.CompanyID ||
+	if !okID || returnedID != *state.mlCardID || !okCompany || returnedCompany != state.mlCompanyID ||
 		!okEvent || returnedEvent != *state.mlCardEventID || !okVersion || returnedVersion <= *state.mlCardVersion ||
 		!okContext || returnedContext != state.mlContextVersion {
 		return unknownOutcome()
 	}
-	currentContext, err := s.ml.CompanyContext(ctx, auth.CompanyID, requestID)
+	currentContext, err := s.ml.CompanyContext(ctx, state.mlCompanyID, requestID)
 	if err != nil {
 		return unknownOutcome()
 	}
@@ -340,7 +343,20 @@ func (s *Service) preflight(ctx context.Context, auth *Authorization, cardID *st
 		return nil, failure(http.StatusConflict, "context_identity_conflict", "The stored BI context does not match the authorized company.")
 	}
 
-	mlContextJSON, err := s.ml.CompanyContext(ctx, auth.CompanyID, requestID)
+	var nativeCard nativeCardRef
+	mlCompanyID, mlProfileID := auth.CompanyID, ""
+	var displayCompany companyIdentity
+	if json.Unmarshal(auth.feed.Data.DisplayCompany, &displayCompany) == nil && displayCompany.ID == externalID {
+		mlCompanyID, mlProfileID = externalID, auth.UserID+":"+externalID
+	}
+	if sourceCard != nil {
+		nativeCard, ok = cardFromBI(sourceCard.MLCard, sourceCard.CardID, auth.CompanyID, externalID, baseVersion)
+		if !ok {
+			return nil, failure(http.StatusBadGateway, "bi_card_contract_error", "The business data service returned an invalid native ML card reference.")
+		}
+		mlCompanyID = nativeCard.CompanyID
+	}
+	mlContextJSON, err := s.ml.CompanyContext(ctx, mlCompanyID, requestID)
 	if err != nil {
 		if isMLStatus(err, http.StatusNotFound) {
 			return nil, failure(http.StatusConflict, "ml_context_conflict", "The ML company context is missing for this Account company UUID.")
@@ -358,13 +374,11 @@ func (s *Service) preflight(ctx context.Context, auth *Authorization, cardID *st
 		biRevision:         biRevision,
 		biCardID:           sourceCardID,
 		mlContextVersion:   mlVersion,
+		mlCompanyID:        mlCompanyID,
+		mlProfileID:        mlProfileID,
 	}
 	if sourceCard == nil {
 		return state, nil
-	}
-	nativeCard, ok := cardFromBI(sourceCard.MLCard, sourceCard.CardID, auth.CompanyID, sourceCard.ContextVersion)
-	if !ok {
-		return nil, failure(http.StatusBadGateway, "bi_card_contract_error", "The business data service returned an invalid native ML card reference.")
 	}
 	mlCardJSON, err := s.ml.Card(ctx, nativeCard.ID, requestID)
 	if err != nil {
@@ -380,10 +394,11 @@ func (s *Service) preflight(ctx context.Context, auth *Authorization, cardID *st
 	currentID, idOK := stringField(mlCard, "card_id")
 	currentCompany, companyOK := stringField(mlCard, "company_id")
 	currentVersion, versionOK := intField(mlCard, "version")
-	currentContext, contextOK := stringField(mlCard, "context_version")
+	currentContext, contextOK := nativeContextVersion(mlCard, nativeCard.CompanyID == externalID)
 	currentEvent, eventOK := stringField(mlCard, "event_id")
-	if !idOK || currentID != nativeCard.ID || !companyOK || currentCompany != auth.CompanyID || !versionOK || currentVersion != nativeCard.Version ||
-		!contextOK || currentContext != nativeCard.ContextVersion || currentContext != mlVersion || !eventOK || currentEvent == "" {
+	if !idOK || currentID != nativeCard.ID || !companyOK || currentCompany != nativeCard.CompanyID || !versionOK || currentVersion != nativeCard.Version ||
+		!contextOK || currentContext != nativeCard.ContextVersion || (nativeCard.CompanyID == auth.CompanyID && currentContext != mlVersion) ||
+		!eventOK || currentEvent == "" {
 		return nil, failure(http.StatusConflict, "ml_card_conflict", "The current ML card is missing or stale relative to BI and company context.")
 	}
 	state.mlCardID = &nativeCard.ID
@@ -400,7 +415,7 @@ type nativeCardRef struct {
 	ContextVersion string
 }
 
-func cardFromBI(raw json.RawMessage, outerID, companyID, contextVersion string) (nativeCardRef, bool) {
+func cardFromBI(raw json.RawMessage, outerID, companyID, externalID, contextVersion string) (nativeCardRef, bool) {
 	fields, err := strictJSONObject(raw)
 	if err != nil {
 		return nativeCardRef{}, false
@@ -408,12 +423,20 @@ func cardFromBI(raw json.RawMessage, outerID, companyID, contextVersion string) 
 	id, idOK := stringField(fields, "card_id")
 	nativeCompany, companyOK := stringField(fields, "company_id")
 	version, versionOK := intField(fields, "version")
-	nativeContext, contextOK := stringField(fields, "context_version")
-	if !idOK || id == "" || id != outerID || !companyOK || nativeCompany != companyID || !versionOK || version < 1 ||
-		!contextOK || !validEffectiveContextVersion(nativeContext, contextVersion) {
+	legacy := nativeCompany == externalID && strings.HasPrefix(externalID, "U_")
+	nativeContext, contextOK := nativeContextVersion(fields, legacy)
+	if !idOK || id == "" || id != outerID || !companyOK || (!legacy && nativeCompany != companyID) || !versionOK || version < 1 ||
+		!contextOK || (!legacy && !validEffectiveContextVersion(nativeContext, contextVersion)) {
 		return nativeCardRef{}, false
 	}
 	return nativeCardRef{ID: id, CompanyID: nativeCompany, Version: version, ContextVersion: nativeContext}, true
+}
+
+func nativeContextVersion(fields map[string]json.RawMessage, legacy bool) (string, bool) {
+	if value, ok := stringField(fields, "context_version"); ok {
+		return value, true
+	}
+	return "", legacy && isNullJSON(fields["context_version"])
 }
 
 func validateBICard(card *bi.ImpactCard, cardID, companyID string, revision *int64) error {
@@ -422,7 +445,7 @@ func validateBICard(card *bi.ImpactCard, cardID, companyID string, revision *int
 		!validContextVersion(card.ContextVersion) {
 		return errors.New("BI card identity mismatch")
 	}
-	if _, ok := cardFromBI(card.MLCard, card.CardID, companyID, card.ContextVersion); !ok {
+	if _, ok := cardFromBI(card.MLCard, card.CardID, companyID, card.CompanyExternalID, card.ContextVersion); !ok {
 		return errors.New("BI native ML card reference mismatch")
 	}
 	return nil

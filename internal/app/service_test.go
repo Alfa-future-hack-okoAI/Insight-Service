@@ -411,6 +411,31 @@ func TestReanalyzeUsesTypedRebuildAndValidatesReturnedVersion(t *testing.T) {
 	}
 }
 
+func TestArchiveCardUsesAuthorizedPresentationCompany(t *testing.T) {
+	service, biReader, mlReader, auth := newFixtures(t)
+	auth.feed.Data.DisplayCompany = json.RawMessage(`{"id":"U_100"}`)
+	archiveVersion := "sha256:" + strings.Repeat("b", 64)
+	mlReader.cardJSON = json.RawMessage(fmt.Sprintf(`{"card_id":%q,"company_id":"U_100","version":7,"context_version":%q,"event_id":"event-1"}`, testCardID, archiveVersion))
+	biReader.card.Data.MLCard = mlReader.cardJSON
+	cardID, revision := testCardID, int64(3)
+	ctx := context.Background()
+	reply := service.Chat(ctx, auth, ChatRequest{CompanyID: testCompanyID, Message: "Что случилось?", CardID: &cardID, Revision: &revision}, "chat")
+	if reply.Failure != nil || mlReader.chatInput.CompanyID != "U_100" || mlReader.chatInput.ProfileID != testUserID+":U_100" {
+		t.Fatalf("archived card chat: failure=%+v input=%+v", reply.Failure, mlReader.chatInput)
+	}
+	mlReader.rebuildJSON = json.RawMessage(fmt.Sprintf(`{"card_id":%q,"company_id":"U_100","version":8,"context_version":%q,"event_id":"event-1"}`, testCardID, testVersion))
+	reanalysis := service.Reanalyze(ctx, auth, cardID, ReanalyzeRequest{CompanyID: testCompanyID, Revision: revision}, "rebuild")
+	if reanalysis.Failure != nil || mlReader.rebuildCalls != 1 {
+		t.Fatalf("archived card rebuild: failure=%+v calls=%d", reanalysis.Failure, mlReader.rebuildCalls)
+	}
+
+	biReader.card.Data.MLCard = json.RawMessage(strings.ReplaceAll(string(mlReader.cardJSON), "U_100", "U_101"))
+	denied := service.Chat(ctx, auth, ChatRequest{CompanyID: testCompanyID, Message: "Что случилось?", CardID: &cardID, Revision: &revision}, "foreign-card")
+	if denied.Failure == nil || mlReader.chatCalls != 1 {
+		t.Fatal("another company's archived card was sent to ML")
+	}
+}
+
 func TestReanalyzeReturnsCacheableOutcomeUnknownWithoutAutomaticRetry(t *testing.T) {
 	service, _, mlReader, auth := newFixtures(t)
 	revision := int64(3)

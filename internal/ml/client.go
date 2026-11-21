@@ -28,6 +28,7 @@ type Reader interface {
 type ChatRequest struct {
 	CompanyID     string  `json:"companyId"`
 	UserID        string  `json:"userId"`
+	ProfileID     string  `json:"profileId,omitempty"`
 	Role          string  `json:"role"`
 	Message       string  `json:"message"`
 	ContextCardID *string `json:"contextCardId,omitempty"`
