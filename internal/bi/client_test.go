@@ -141,3 +141,41 @@ func TestCardUsesOpaqueSinglePathSegmentAndRevision(t *testing.T) {
 		t.Fatalf("typed card result lost its ID or raw JSON: %#v", got)
 	}
 }
+
+func TestRefreshPresentationUsesBIRequestContract(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{
+		{"no content", http.StatusNoContent},
+		{"redirect", http.StatusTemporaryRedirect},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls int
+			client := testClient(t, 1024, func(request *http.Request) (*http.Response, error) {
+				calls++
+				if request.Method != http.MethodPost || request.URL.EscapedPath() != "/bi/v1/companies/company%2Fid/presentation/refresh" || request.Body != nil {
+					t.Fatalf("unexpected refresh request: %s %s", request.Method, request.URL)
+				}
+				if request.Header.Get("Authorization") != "Bearer token" || request.Header.Get("Accept") != "application/json" || request.Header.Get("X-Request-ID") != "request-1" {
+					t.Fatal("refresh request is missing BI headers")
+				}
+				return response(request, tc.status, "", http.Header{"Location": []string{"http://other.local/destination"}}), nil
+			})
+			client.baseURL.Path = "/bi"
+			err := client.RefreshPresentation(context.Background(), "token", "company/id", "request-1")
+			if tc.status == http.StatusNoContent && err != nil {
+				t.Fatalf("RefreshPresentation() error: %v", err)
+			}
+			if tc.status == http.StatusTemporaryRedirect {
+				var upstreamErr *UpstreamError
+				if !errors.As(err, &upstreamErr) || upstreamErr.Kind != ErrorRedirect || upstreamErr.StatusCode != tc.status {
+					t.Fatalf("RefreshPresentation() error = %#v, want redirect rejection", err)
+				}
+			}
+			if calls != 1 {
+				t.Fatalf("refresh caused %d upstream requests", calls)
+			}
+		})
+	}
+}

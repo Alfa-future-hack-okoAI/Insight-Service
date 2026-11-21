@@ -95,21 +95,24 @@ History is durable across service restarts. It is retained in the configured Pos
 
 `revision` is valid only with `card_id`. `context_version`, when present, must equal the currently authorized BI base context version. If `conversation_id` is omitted, a new conversation is created and the first turn is appended. If supplied, the turn is appended to that owned conversation. A successful response preserves the existing ML reply fields, adds `provenance` and `conversation_id`, and sets `X-Conversation-ID` after reservation; the same ID is returned on replay and unknown outcomes.
 
-Conversation history is not sent to ML. The adapter calls the existing ML `POST /v1/chat` contract with this payload shape, populated only with server-verified values and the current user message:
+The adapter calls the existing ML `POST /v1/chat` contract with this payload shape, populated with server-verified values and the current user message:
 
 ```json
 {
-  "companyId": "<authorized Account company UUID>",
+  "companyId": "<verified ML company ID>",
   "userId": "<verified JWT sub>",
   "role": "<trusted BI role>",
   "message": "<current message>",
-  "contextCardId": "<verified native ML card ID>"
+  "contextCardId": "<verified native ML card ID>",
+  "profileId": "<verified user ID>:<archive company ID>"
 }
 ```
 
-`contextCardId` is omitted when no card is selected. Insight does not send `conversation_id`, prior turns, profile ID, or a serialized BI context in the message.
+`contextCardId` is omitted when no card is selected. `profileId` is sent only when the BI display company uses the authorized `U_*` external ID. `conversation_id`, prior turns, and the serialized BI context stay in Insight.
 
-For a card-based chat, BI's outer card must match the requested company/card/revision, and `ml_card.card_id` must match its outer `card_id`; the native card company UUID and version are checked against current ML data. For a chat without a card, BI must provide an authorized company snapshot and current analysis context. In both cases, Insight loads the exact BI snapshot and checks the current ML company context against the Account UUID and BI external ID. The ML context must have `origin: "account"` and the BI base context version; Insight derives any effective `|uN` suffix from the last ML override. Card checks compare the exact native ML card ID, company UUID, version, and effective context.
+For a card-based chat, BI's outer card must match the requested company, card, and revision. `ml_card.card_id` must match the outer `card_id`. Insight uses the native card's company ID for ML, either the authorized Account UUID or the matching `U_*` external ID. For a chat without a card, Insight uses the Account UUID unless the BI display company uses the authorized `U_*` ID.
+
+In both cases, Insight checks the exact BI context snapshot against the authorized Account UUID and external ID. The current ML company context must have `origin: "account"`, the same external ID, and the BI base context version. Insight derives any effective `|uN` suffix from the last ML override. The ML card must match the BI reference's ID, company, version, and card context. A card under the Account UUID must also use the current effective ML context. An archived card may retain its historical context version or omit it.
 
 These are preflight checks, not an atomic snapshot with the ML call. The response provenance includes the BI base context and effective ML context; `exact_snapshot_guaranteed` is `false`. A context mismatch or stale card returns `409` instead of silently falling back to general chat.
 
@@ -117,9 +120,9 @@ These are preflight checks, not an atomic snapshot with the ML call. The respons
 
 `POST /v1/cards/{card_id}/reanalyze` requires `company_id` (UUID) and a positive BI `revision`; `context_version` and `instruction` are optional. The instruction must contain 1–4000 UTF-8 bytes when provided. The route performs the same BI authorization, card validation, and current ML context/card checks as chat.
 
-Insight calls the existing ML `POST /v1/cards/{native_card_id}/rebuild` route. It verifies the returned card ID, company ID, version increase, and current context. Insight requests a BI presentation refresh after a reanalysis or a chat response that changes a card, company context, or display profile. The response includes `presentation_sync` with `synced` or `pending`. If the refresh is pending, the client can refresh the BI presentation and read the current BI revision without repeating the ML mutation.
+Insight calls the existing ML `POST /v1/cards/{native_card_id}/rebuild` route. It verifies the returned card ID, company ID, event ID, version increase, and current context.
 
-The current adapter targets the Account-UUID integration baseline: BI `dev` `61ce33967a5f648241e6b2a884bbe40053e55b53` and ML `dev` `78619631103fc668a982c78e2a3ab540e2dd2c84`. A different ML company identity origin is rejected with `409`; Insight does not guess `U_*` identifiers or claim support for other import modes.
+Insight requests a BI presentation refresh after a reanalysis or a chat response with card, company context, or display profile data. `presentation_sync` is `synced` when BI confirms the refresh, `pending` when the refresh fails, or `not_requested` when the BI adapter has no refresh operation. Plain chat responses omit `presentation_sync`. If a refresh is pending, the client can refresh the BI presentation and read the current BI revision without repeating the ML mutation.
 
 ## Idempotency and mutation outcomes
 

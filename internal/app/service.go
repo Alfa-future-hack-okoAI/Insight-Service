@@ -19,6 +19,10 @@ import (
 const (
 	maxMessageBytes     = 8000
 	maxInstructionBytes = 4000
+
+	biSyncNotRequested = "not_requested"
+	biSyncPending      = "pending"
+	biSyncSynced       = "synced"
 )
 
 type Service struct {
@@ -174,12 +178,12 @@ func (s *Service) Chat(ctx context.Context, auth *Authorization, request ChatReq
 	if err != nil {
 		return unknownOutcome()
 	}
-	provenance := makeProvenance(auth, state, nil, nil)
+	prov := makeProvenance(auth, state, nil, nil)
 	if hasPresentationChange(payload) {
-		provenance.BISyncStatus = s.refreshPresentation(ctx, auth, requestID)
-		payload["presentation_sync"], _ = json.Marshal(provenance.BISyncStatus)
+		prov.BISyncStatus = s.refreshPresentation(ctx, auth, requestID)
+		payload["presentation_sync"], _ = json.Marshal(prov.BISyncStatus)
 	}
-	payload["provenance"], _ = json.Marshal(provenance)
+	payload["provenance"], _ = json.Marshal(prov)
 	return Result{Value: payload, Cache: true}
 }
 
@@ -225,19 +229,20 @@ func (s *Service) Reanalyze(ctx context.Context, auth *Authorization, cardID str
 	}
 	prov := makeProvenance(auth, state, state.mlCardVersion, &returnedVersion)
 	prov.BISyncStatus = s.refreshPresentation(ctx, auth, requestID)
-	if prov.BISyncStatus == "not_requested" {
+	if prov.BISyncStatus == biSyncNotRequested {
 		unchanged := true
 		prov.BIRevisionUnchanged = &unchanged
 	}
 	return Result{Value: map[string]any{
-		"card": json.RawMessage(cardJSON), "provenance": prov,
+		"card":              json.RawMessage(cardJSON),
+		"provenance":        prov,
 		"presentation_sync": prov.BISyncStatus,
 	}, Cache: true}
 }
 
 func hasPresentationChange(payload map[string]json.RawMessage) bool {
 	for _, field := range []string{"profile", "card", "company"} {
-		if value := payload[field]; len(value) != 0 && !isNullJSON(value) {
+		if !isNullJSON(payload[field]) {
 			return true
 		}
 	}
@@ -247,12 +252,12 @@ func hasPresentationChange(payload map[string]json.RawMessage) bool {
 func (s *Service) refreshPresentation(ctx context.Context, auth *Authorization, requestID string) string {
 	refresher, ok := s.bi.(bi.PresentationRefresher)
 	if !ok {
-		return "not_requested"
+		return biSyncNotRequested
 	}
-	if refresher.RefreshPresentation(ctx, auth.token, auth.CompanyID, requestID) != nil {
-		return "pending"
+	if err := refresher.RefreshPresentation(ctx, auth.token, auth.CompanyID, requestID); err != nil {
+		return biSyncPending
 	}
-	return "synced"
+	return biSyncSynced
 }
 
 func ValidateChatRequest(request ChatRequest) *Failure {
@@ -345,8 +350,7 @@ func (s *Service) preflight(ctx context.Context, auth *Authorization, cardID *st
 
 	var nativeCard nativeCardRef
 	mlCompanyID, mlProfileID := auth.CompanyID, ""
-	var displayCompany companyIdentity
-	if json.Unmarshal(auth.feed.Data.DisplayCompany, &displayCompany) == nil && displayCompany.ID == externalID {
+	if usesArchivePresentation(auth.feed.Data.DisplayCompany, externalID) {
 		mlCompanyID, mlProfileID = externalID, auth.UserID+":"+externalID
 	}
 	if sourceCard != nil {
@@ -359,7 +363,7 @@ func (s *Service) preflight(ctx context.Context, auth *Authorization, cardID *st
 	mlContextJSON, err := s.ml.CompanyContext(ctx, mlCompanyID, requestID)
 	if err != nil {
 		if isMLStatus(err, http.StatusNotFound) {
-			return nil, failure(http.StatusConflict, "ml_context_conflict", "The ML company context is missing for this Account company UUID.")
+			return nil, failure(http.StatusConflict, "ml_context_conflict", "The ML company context is missing for the authorized company.")
 		}
 		return nil, mlFailure(err)
 	}
@@ -394,10 +398,11 @@ func (s *Service) preflight(ctx context.Context, auth *Authorization, cardID *st
 	currentID, idOK := stringField(mlCard, "card_id")
 	currentCompany, companyOK := stringField(mlCard, "company_id")
 	currentVersion, versionOK := intField(mlCard, "version")
-	currentContext, contextOK := nativeContextVersion(mlCard, nativeCard.CompanyID == externalID)
+	archived := isArchivedCompany(nativeCard.CompanyID, externalID)
+	currentContext, contextOK := nativeContextVersion(mlCard, archived)
 	currentEvent, eventOK := stringField(mlCard, "event_id")
 	if !idOK || currentID != nativeCard.ID || !companyOK || currentCompany != nativeCard.CompanyID || !versionOK || currentVersion != nativeCard.Version ||
-		!contextOK || currentContext != nativeCard.ContextVersion || (nativeCard.CompanyID == auth.CompanyID && currentContext != mlVersion) ||
+		!contextOK || currentContext != nativeCard.ContextVersion || (!archived && currentContext != mlVersion) ||
 		!eventOK || currentEvent == "" {
 		return nil, failure(http.StatusConflict, "ml_card_conflict", "The current ML card is missing or stale relative to BI and company context.")
 	}
@@ -423,20 +428,20 @@ func cardFromBI(raw json.RawMessage, outerID, companyID, externalID, contextVers
 	id, idOK := stringField(fields, "card_id")
 	nativeCompany, companyOK := stringField(fields, "company_id")
 	version, versionOK := intField(fields, "version")
-	legacy := nativeCompany == externalID && strings.HasPrefix(externalID, "U_")
-	nativeContext, contextOK := nativeContextVersion(fields, legacy)
-	if !idOK || id == "" || id != outerID || !companyOK || (!legacy && nativeCompany != companyID) || !versionOK || version < 1 ||
-		!contextOK || (!legacy && !validEffectiveContextVersion(nativeContext, contextVersion)) {
+	archived := isArchivedCompany(nativeCompany, externalID)
+	nativeContext, contextOK := nativeContextVersion(fields, archived)
+	if !idOK || id == "" || id != outerID || !companyOK || (!archived && nativeCompany != companyID) || !versionOK || version < 1 ||
+		!contextOK || (!archived && !validEffectiveContextVersion(nativeContext, contextVersion)) {
 		return nativeCardRef{}, false
 	}
 	return nativeCardRef{ID: id, CompanyID: nativeCompany, Version: version, ContextVersion: nativeContext}, true
 }
 
-func nativeContextVersion(fields map[string]json.RawMessage, legacy bool) (string, bool) {
+func nativeContextVersion(fields map[string]json.RawMessage, archived bool) (string, bool) {
 	if value, ok := stringField(fields, "context_version"); ok {
 		return value, true
 	}
-	return "", legacy && isNullJSON(fields["context_version"])
+	return "", archived && isNullJSON(fields["context_version"])
 }
 
 func validateBICard(card *bi.ImpactCard, cardID, companyID string, revision *int64) error {
@@ -530,7 +535,7 @@ func makeProvenance(auth *Authorization, state *preflight, before, after *int64)
 		MLCardVersionAfter:      after,
 		CheckedAt:               time.Now().UTC().Format(time.RFC3339Nano),
 		ExactSnapshotGuaranteed: false,
-		BISyncStatus:            "not_requested",
+		BISyncStatus:            biSyncNotRequested,
 	}
 }
 
@@ -571,6 +576,19 @@ func companyFromJSON(raw json.RawMessage) (companyIdentity, bool) {
 	id, okID := stringField(fields, "id")
 	external, okExternal := stringField(fields, "external_id")
 	return companyIdentity{ID: id, ExternalID: external}, okID && okExternal
+}
+
+func usesArchivePresentation(raw json.RawMessage, externalID string) bool {
+	fields, err := strictJSONObject(raw)
+	if err != nil {
+		return false
+	}
+	id, ok := stringField(fields, "id")
+	return ok && isArchivedCompany(id, externalID)
+}
+
+func isArchivedCompany(companyID, externalID string) bool {
+	return companyID == externalID && strings.HasPrefix(externalID, "U_")
 }
 
 func snapshotCompany(raw json.RawMessage) (companyIdentity, bool) {

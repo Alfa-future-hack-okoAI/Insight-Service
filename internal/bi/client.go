@@ -37,6 +37,7 @@ type Reader interface {
 	Ready(context.Context, string) error
 }
 
+// PresentationRefresher is the BI operation used after a confirmed ML mutation.
 type PresentationRefresher interface {
 	RefreshPresentation(context.Context, string, string, string) error
 }
@@ -130,21 +131,18 @@ func (c *Client) CompanyContext(ctx context.Context, token, companyID, contextVe
 }
 
 func (c *Client) RefreshPresentation(ctx context.Context, token, companyID, requestID string) error {
-	path := strings.TrimRight(c.baseURL.String(), "/") + "/v1/companies/" + url.PathEscape(companyID) + "/presentation/refresh"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, path, nil)
+	request, err := c.newRequest(ctx, http.MethodPost, token, []string{"v1", "companies", companyID, "presentation", "refresh"}, nil, requestID)
+	if err != nil {
+		return err
+	}
+	response, err := c.http.Do(request)
 	if err != nil {
 		return &UpstreamError{Kind: ErrorNetwork}
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("X-Request-ID", requestID)
-	res, err := c.http.Do(req)
-	if err != nil {
-		return &UpstreamError{Kind: ErrorNetwork}
-	}
-	defer res.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
-	if res.StatusCode != http.StatusNoContent {
-		return &UpstreamError{Kind: ErrorHTTP, StatusCode: res.StatusCode}
+	defer response.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+	if response.StatusCode != http.StatusNoContent {
+		return errorForStatus(response.StatusCode)
 	}
 	return nil
 }
@@ -166,16 +164,12 @@ func (c *Client) Ready(ctx context.Context, requestID string) error {
 	defer response.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 	if response.StatusCode != http.StatusOK {
-		kind := ErrorHTTP
-		if response.StatusCode >= 300 && response.StatusCode < 400 {
-			kind = ErrorRedirect
-		}
-		return &UpstreamError{Kind: kind, StatusCode: response.StatusCode}
+		return errorForStatus(response.StatusCode)
 	}
 	return nil
 }
 
-func (c *Client) getJSON(ctx context.Context, token string, pathSegments []string, query url.Values, requestID string) (json.RawMessage, error) {
+func (c *Client) newRequest(ctx context.Context, method, token string, pathSegments []string, query url.Values, requestID string) (*http.Request, error) {
 	u := *c.baseURL
 	escapedPath := strings.TrimRight(u.EscapedPath(), "/")
 	for _, segment := range pathSegments {
@@ -191,26 +185,29 @@ func (c *Client) getJSON(ctx context.Context, token string, pathSegments []strin
 		u.RawQuery = query.Encode()
 	}
 
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	request, err := http.NewRequestWithContext(ctx, method, u.String(), nil)
 	if err != nil {
 		return nil, &UpstreamError{Kind: ErrorNetwork}
 	}
 	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("X-Request-ID", requestID)
+	return request, nil
+}
 
+func (c *Client) getJSON(ctx context.Context, token string, pathSegments []string, query url.Values, requestID string) (json.RawMessage, error) {
+	request, err := c.newRequest(ctx, http.MethodGet, token, pathSegments, query, requestID)
+	if err != nil {
+		return nil, err
+	}
 	response, err := c.http.Do(request)
 	if err != nil {
 		return nil, &UpstreamError{Kind: ErrorNetwork}
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		kind := ErrorHTTP
-		if response.StatusCode >= 300 && response.StatusCode < 400 {
-			kind = ErrorRedirect
-		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
-		return nil, &UpstreamError{Kind: kind, StatusCode: response.StatusCode}
+		return nil, errorForStatus(response.StatusCode)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(response.Body, c.maxBytes+1))
@@ -225,6 +222,13 @@ func (c *Client) getJSON(ctx context.Context, token string, pathSegments []strin
 		return nil, &UpstreamError{Kind: ErrorInvalidJSON}
 	}
 	return json.RawMessage(body), nil
+}
+
+func errorForStatus(status int) *UpstreamError {
+	if status >= 300 && status < 400 {
+		return &UpstreamError{Kind: ErrorRedirect, StatusCode: status}
+	}
+	return &UpstreamError{Kind: ErrorHTTP, StatusCode: status}
 }
 
 func setOptional(query url.Values, key, value string) {

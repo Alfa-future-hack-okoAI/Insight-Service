@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -58,6 +59,18 @@ func (f *fakeBI) CompanyContext(_ context.Context, token, companyID, version, _ 
 }
 
 func (f *fakeBI) Ready(context.Context, string) error { return nil }
+
+type refreshingBI struct {
+	*fakeBI
+	refreshErr   error
+	refreshCalls int
+}
+
+func (f *refreshingBI) RefreshPresentation(_ context.Context, token, companyID, _ string) error {
+	f.refreshCalls++
+	f.lastToken, f.lastCardID = token, companyID
+	return f.refreshErr
+}
 
 type fakeML struct {
 	companyContext     json.RawMessage
@@ -433,6 +446,60 @@ func TestArchiveCardUsesAuthorizedPresentationCompany(t *testing.T) {
 	denied := service.Chat(ctx, auth, ChatRequest{CompanyID: testCompanyID, Message: "Что случилось?", CardID: &cardID, Revision: &revision}, "foreign-card")
 	if denied.Failure == nil || mlReader.chatCalls != 1 {
 		t.Fatal("another company's archived card was sent to ML")
+	}
+}
+
+func TestChatUsesOnlyAuthorizedArchivePresentationID(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		externalID string
+		display    string
+		companyID  string
+		profileID  string
+	}{
+		{"archive", "U_100", `{"id":"U_100"}`, "U_100", testUserID + ":U_100"},
+		{"foreign ID", "U_100", `{"id":"U_101"}`, testCompanyID, ""},
+		{"duplicate ID", "U_100", `{"id":"U_101","id":"U_100"}`, testCompanyID, ""},
+		{"other external ID format", "company-100", `{"id":"company-100"}`, testCompanyID, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, biReader, mlReader, auth := newFixtures(t)
+			auth.feed.Data.DisplayCompany = json.RawMessage(tc.display)
+			auth.feed.Data.Company = json.RawMessage(strings.ReplaceAll(string(auth.feed.Data.Company), "U_100", tc.externalID))
+			biReader.snapshot = json.RawMessage(strings.ReplaceAll(string(biReader.snapshot), "U_100", tc.externalID))
+			mlReader.companyContext = json.RawMessage(strings.ReplaceAll(string(mlReader.companyContext), "U_100", tc.externalID))
+			result := service.Chat(context.Background(), auth, ChatRequest{CompanyID: testCompanyID, Message: "Что случилось?"}, "chat")
+			if result.Failure != nil || mlReader.chatInput.CompanyID != tc.companyID || mlReader.chatInput.ProfileID != tc.profileID {
+				t.Fatalf("Chat() failure=%+v input=%+v", result.Failure, mlReader.chatInput)
+			}
+		})
+	}
+}
+
+func TestChatPreservesMLResultWhenBIRefreshFails(t *testing.T) {
+	service, biReader, mlReader, auth := newFixtures(t)
+	refresher := &refreshingBI{fakeBI: biReader, refreshErr: errors.New("BI unavailable")}
+	service.bi = refresher
+	ctx := context.Background()
+	input := ChatRequest{CompanyID: testCompanyID, Message: "Что случилось?"}
+	result := service.Chat(ctx, auth, input, "chat")
+	if result.Failure != nil || refresher.refreshCalls != 0 {
+		t.Fatalf("plain Chat() failure=%+v refresh calls=%d", result.Failure, refresher.refreshCalls)
+	}
+	if payload := result.Value.(map[string]json.RawMessage); payload["presentation_sync"] != nil {
+		t.Fatalf("plain chat returned a refresh result: %s", payload["presentation_sync"])
+	}
+
+	mlReader.chatJSON = json.RawMessage(`{"content":"Готово","profile":{"version":2}}`)
+	input.Message = "Измени профиль"
+	result = service.Chat(ctx, auth, input, "change")
+	if result.Failure != nil || !result.Cache || mlReader.chatCalls != 2 || refresher.refreshCalls != 1 ||
+		refresher.lastToken != auth.token || refresher.lastCardID != testCompanyID {
+		t.Fatalf("mutating Chat() failure=%+v ML calls=%d refresh calls=%d", result.Failure, mlReader.chatCalls, refresher.refreshCalls)
+	}
+	payload := result.Value.(map[string]json.RawMessage)
+	if string(payload["presentation_sync"]) != `"pending"` || string(payload["content"]) != `"Готово"` {
+		t.Fatalf("mutating Chat() returned %v", payload)
 	}
 }
 
