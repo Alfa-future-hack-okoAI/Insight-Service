@@ -107,6 +107,7 @@ type preflight struct {
 	mlCardVersion      *int64
 	mlCardID           *string
 	mlCardEventID      *string
+	mlCardContext      string
 	cardJSON           json.RawMessage
 }
 
@@ -227,7 +228,6 @@ func (s *Service) Reanalyze(ctx context.Context, auth *Authorization, cardID str
 	returnedCompany, okCompany := stringField(returnedCard, "company_id")
 	returnedEvent, okEvent := stringField(returnedCard, "event_id")
 	returnedVersion, okVersion := intField(returnedCard, "version")
-	returnedContext, okContext := stringField(returnedCard, "context_version")
 	changes := returnedCard["changes"]
 	var rebuild struct {
 		Rebuilt *bool `json:"rebuilt"`
@@ -236,13 +236,14 @@ func (s *Service) Reanalyze(ctx context.Context, auth *Authorization, cardID str
 		return unknownOutcome()
 	}
 	unchanged := rebuild.Rebuilt != nil && !*rebuild.Rebuilt
-	validVersion := returnedVersion > *state.mlCardVersion
+	returnedContext, okContext := nativeContextVersion(returnedCard, unchanged && isArchivedCompany(state.mlCompanyID, state.companyExternalID))
+	validVersion := returnedVersion > *state.mlCardVersion && returnedContext == state.mlContextVersion
 	if unchanged {
-		validVersion = returnedVersion == *state.mlCardVersion
+		validVersion = returnedVersion == *state.mlCardVersion && returnedContext == state.mlCardContext
 	}
 	if !okID || returnedID != *state.mlCardID || !okCompany || returnedCompany != state.mlCompanyID ||
 		!okEvent || returnedEvent != *state.mlCardEventID || !okVersion || !validVersion ||
-		!okContext || returnedContext != state.mlContextVersion {
+		!okContext {
 		return unknownOutcome()
 	}
 	currentContext, err := s.ml.CompanyContext(ctx, state.mlCompanyID, requestID)
@@ -463,6 +464,7 @@ func (s *Service) preflight(ctx context.Context, auth *Authorization, cardID *st
 	state.mlCardID = &nativeCard.ID
 	state.mlCardVersion = &nativeCard.Version
 	state.mlCardEventID = &currentEvent
+	state.mlCardContext = currentContext
 	state.cardJSON = append(json.RawMessage(nil), mlCardJSON...)
 	return state, nil
 }

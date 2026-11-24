@@ -438,6 +438,29 @@ func TestReanalyzeReturnsMLChangesWhenNoNewVersionWasBuilt(t *testing.T) {
 	}
 }
 
+func TestUnchangedArchiveCardRetainsItsOriginalContext(t *testing.T) {
+	for _, nativeContext := range []string{`null`, `"sha256:` + strings.Repeat("b", 64) + `"`} {
+		t.Run(nativeContext, func(t *testing.T) {
+			service, biReader, mlReader, auth := newFixtures(t)
+			auth.feed.Data.DisplayCompany = json.RawMessage(`{"id":"U_100"}`)
+			raw := fmt.Sprintf(`{"card_id":%q,"company_id":"U_100","version":7,"context_version":%s,"event_id":"event-1"}`, testCardID, nativeContext)
+			biReader.card.Data.MLCard = json.RawMessage(raw)
+			mlReader.cardJSON = json.RawMessage(raw)
+			mlReader.rebuildJSON = json.RawMessage(strings.TrimSuffix(raw, "}") +
+				`,"changes":{"rebuilt":false,"from_version":7,"to_version":7,"blocks":{},"channels":[]}}`)
+
+			input := ReanalyzeRequest{CompanyID: testCompanyID, Revision: 3}
+			result := service.Reanalyze(context.Background(), auth, testCardID, input, "archive-rebuild")
+			if result.Failure != nil || !result.Cache {
+				t.Fatalf("known unchanged archive card was rejected: %+v", result)
+			}
+			if _, ok := result.Value.(map[string]any)["changes"]; !ok {
+				t.Fatal("response lost the top-level changes")
+			}
+		})
+	}
+}
+
 func TestArchiveCardUsesAuthorizedPresentationCompany(t *testing.T) {
 	service, biReader, mlReader, auth := newFixtures(t)
 	auth.feed.Data.DisplayCompany = json.RawMessage(`{"id":"U_100"}`)
