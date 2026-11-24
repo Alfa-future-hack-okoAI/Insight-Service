@@ -80,7 +80,7 @@ History is durable across service restarts. It is retained in the configured Pos
 
 ## Chat
 
-`POST /v1/chat` accepts JSON with `company_id` (UUID), a bounded UTF-8 `message`, and optional `card_id`, `revision`, `context_version`, and `conversation_id`:
+`POST /v1/chat` accepts JSON with `company_id` (UUID), a bounded UTF-8 `message`, and optional `card_id`, `revision`, `context_version`, `conversation_id`, `context_feed_item_id`, and `history`:
 
 ```json
 {
@@ -89,7 +89,9 @@ History is durable across service restarts. It is retained in the configured Pos
   "conversation_id": "<UUID>",
   "card_id": "opaque-bi-card-id",
   "revision": 3,
-  "context_version": "sha256:<BI-context-version>"
+  "context_version": "sha256:<BI-context-version>",
+  "context_feed_item_id": "<news UUID>",
+  "history": [{"role": "user", "content": "What happened?"}, {"role": "assistant", "content": "The central bank announced a decision."}]
 }
 ```
 
@@ -104,11 +106,13 @@ The adapter calls the existing ML `POST /v1/chat` contract with this payload sha
   "role": "<trusted BI role>",
   "message": "<current message>",
   "contextCardId": "<verified native ML card ID>",
-  "profileId": "<verified user ID>:<archive company ID>"
+  "profileId": "<verified user ID>:<archive company ID>",
+  "contextFeedItemId": "<news UUID>",
+  "history": [{"role": "user", "content": "What happened?"}, {"role": "assistant", "content": "The central bank announced a decision."}]
 }
 ```
 
-`contextCardId` is omitted when no card is selected. `profileId` is sent only when the BI display company uses the authorized `U_*` external ID. `conversation_id`, prior turns, and the serialized BI context stay in Insight.
+`contextCardId` is omitted when no card is selected. `profileId` is sent only when the BI display company uses the authorized `U_*` external ID. `context_feed_item_id` identifies the news item and must match the event of a selected card. `history` contains up to 20 prior turns, oldest first, with `user` or `assistant` roles and up to 4000 characters per turn. An explicit empty array tells ML to use no prior turns. Omitting it lets ML use its own history. The conversation ID and the serialized BI context stay in Insight. If ML attempts to rebuild a card, the chat response includes `changes`.
 
 For a card-based chat, BI's outer card must match the requested company, card, and revision. `ml_card.card_id` must match the outer `card_id`. Insight uses the native card's company ID for ML, either the authorized Account UUID or the matching `U_*` external ID. For a chat without a card, Insight uses the Account UUID unless the BI display company uses the authorized `U_*` ID.
 
@@ -120,9 +124,9 @@ These are preflight checks, not an atomic snapshot with the ML call. The respons
 
 `POST /v1/cards/{card_id}/reanalyze` requires `company_id` (UUID) and a positive BI `revision`; `context_version` and `instruction` are optional. The instruction must contain 1–4000 UTF-8 bytes when provided. The route performs the same BI authorization, card validation, and current ML context/card checks as chat.
 
-Insight calls the existing ML `POST /v1/cards/{native_card_id}/rebuild` route. It verifies the returned card ID, company ID, event ID, version increase, and current context.
+Insight calls the existing ML `POST /v1/cards/{native_card_id}/rebuild` route. It verifies the returned card ID, company ID, event ID, card version, and current context. The response includes `changes` when ML supplies it. When `changes.rebuilt` is `false`, the version stays the same and Insight skips the BI refresh.
 
-Insight requests a BI presentation refresh after a reanalysis or a chat response with card, company context, or display profile data. `presentation_sync` is `synced` when BI confirms the refresh, `pending` when the refresh fails, or `not_requested` when the BI adapter has no refresh operation. Plain chat responses omit `presentation_sync`. If a refresh is pending, the client can refresh the BI presentation and read the current BI revision without repeating the ML mutation.
+Insight requests a BI presentation refresh after a successful rebuild or a chat response that changes company context or the display profile. `presentation_sync` is `synced` when BI confirms the refresh, `pending` when the refresh fails, or `not_requested` when the BI adapter has no refresh operation. Plain chat responses omit `presentation_sync`. If a refresh is pending, the client can refresh the BI presentation and read the current BI revision without repeating the ML mutation.
 
 ## Idempotency and mutation outcomes
 

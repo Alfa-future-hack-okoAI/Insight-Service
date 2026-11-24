@@ -25,13 +25,20 @@ type Reader interface {
 	Ready(context.Context, string) error
 }
 
+type ChatTurn struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
 type ChatRequest struct {
-	CompanyID     string  `json:"companyId"`
-	UserID        string  `json:"userId"`
-	ProfileID     string  `json:"profileId,omitempty"`
-	Role          string  `json:"role"`
-	Message       string  `json:"message"`
-	ContextCardID *string `json:"contextCardId,omitempty"`
+	CompanyID         string      `json:"companyId"`
+	UserID            string      `json:"userId"`
+	ProfileID         string      `json:"profileId,omitempty"`
+	Role              string      `json:"role"`
+	Message           string      `json:"message"`
+	ContextCardID     *string     `json:"contextCardId,omitempty"`
+	ContextFeedItemID *string     `json:"contextFeedItemId,omitempty"`
+	History           *[]ChatTurn `json:"history,omitempty"`
 }
 
 type Client struct {
