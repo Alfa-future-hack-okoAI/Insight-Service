@@ -165,6 +165,8 @@ func TestChatStrictInputValidationStopsBeforeBI(t *testing.T) {
 		{name: "missing idempotency key", contentType: "application/json", body: `{"company_id":"` + chatCompanyID + `","message":"hello"}`},
 		{name: "invalid idempotency key", contentType: "application/json", body: `{"company_id":"` + chatCompanyID + `","message":"hello"}`, key: "not-a-uuid"},
 		{name: "arbitrary query", contentType: "application/json", body: `{"company_id":"` + chatCompanyID + `","message":"hello"}`, key: chatKey, query: "?role=CEO"},
+		{name: "invalid history role", contentType: "application/json", body: `{"company_id":"` + chatCompanyID + `","message":"hello","history":[{"role":"system","content":"hello"}]}`, key: chatKey},
+		{name: "invalid news context", contentType: "application/json", body: `{"company_id":"` + chatCompanyID + `","message":"hello","context_feed_item_id":"not-a-uuid"}`, key: chatKey},
 		{name: "oversize", contentType: "application/json", body: `{"company_id":"` + chatCompanyID + `","message":"hello"}`, key: chatKey, maxBytes: 8},
 	}
 	for _, tc := range tests {

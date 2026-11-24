@@ -196,7 +196,7 @@ func (h *Handler) chat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input app.ChatRequest
-	body, ok := h.readJSONBody(w, r, []string{"company_id", "message", "card_id", "revision", "context_version", "conversation_id"}, &input)
+	body, ok := h.readJSONBody(w, r, []string{"company_id", "message", "card_id", "revision", "context_version", "conversation_id", "context_feed_item_id", "history"}, &input)
 	if !ok {
 		return
 	}
@@ -1033,7 +1033,7 @@ func marshalJSONNoEscape(value any) ([]byte, error) {
 
 const openAPIDocument = `{
   "openapi": "3.0.3",
-  "info": {"title": "Insight-Service", "version": "0.3.0", "description": "Authorized BI reads, durable conversation history, and stateless per-turn chat/reanalysis through the pinned ML API. Conversations are stored in Insight PostgreSQL and are never sent to ML."},
+  "info": {"title": "Insight-Service", "version": "0.3.0", "description": "Authorized BI reads, durable conversation history, and stateless per-turn chat/reanalysis through the pinned ML API. Conversations are stored in Insight PostgreSQL. Chat can forward the prior turns supplied in history."},
   "paths": {
     "/healthz": {"get": {"summary": "Liveness", "responses": {"200": {"description": "Service process is alive"}}}},
     "/readyz": {"get": {"summary": "Readiness", "responses": {"200": {"description": "Database ping and BI/ML metadata probes succeeded"}, "503": {"description": "Storage or an upstream is unavailable"}}}},
@@ -1112,7 +1112,7 @@ const openAPIDocument = `{
     "/v1/chat": {
       "post": {
         "summary": "Answer a question using the current authorized company context and optional card",
-        "description": "BI revalidates membership and any selected conversation/card before the durable idempotency lookup. Each message is sent alone to the existing ML endpoint; conversation history and conversation_id are never sent to ML. Storage does not make ML execution distributed exactly-once.",
+        "description": "BI revalidates membership and any selected conversation/card before the durable idempotency lookup. The message and optional history and event context are sent to ML. The conversation ID stays in Insight. Storage does not make ML execution distributed exactly-once.",
         "security": [{"BearerAuth": []}],
         "parameters": [{"$ref": "#/components/parameters/IdempotencyKey"}],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ChatRequest"}}}},
@@ -1130,7 +1130,7 @@ const openAPIDocument = `{
         "parameters": [{"name": "card_id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 250}}, {"$ref": "#/components/parameters/IdempotencyKey"}],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReanalyzeRequest"}}}},
         "responses": {
-          "200": {"description": "Native ML card and before/after provenance", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReanalyzeResponse"}}}},
+          "200": {"description": "Native ML card, rebuild changes when available, and version provenance", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReanalyzeResponse"}}}},
           "400": {"description": "Invalid or ambiguous request"}, "401": {"description": "Missing or invalid Bearer subject"}, "403": {"description": "BI denied current company membership"}, "404": {"description": "BI card not found"}, "409": {"description": "BI/ML context conflict or idempotency key reuse"}, "413": {"description": "Request body too large"}, "415": {"description": "Content-Type must be application/json"}, "502": {"description": "BI/ML contract or upstream failure"}, "504": {"description": "Mutation outcome unknown; same key/body replays this result without retry"}
         }
       }
@@ -1145,11 +1145,12 @@ const openAPIDocument = `{
       "ConversationPage": {"type": "object", "required": ["items"], "properties": {"items": {"type": "array", "items": {"$ref": "#/components/schemas/Conversation"}}, "next_cursor": {"type": "string"}}},
       "HistoryTurn": {"type": "object", "required": ["sequence", "message", "status", "created_at"], "properties": {"sequence": {"type": "integer", "minimum": 1}, "message": {"type": "string"}, "card_id": {"type": "string"}, "revision": {"type": "integer"}, "context_version": {"type": "string"}, "status": {"type": "string", "enum": ["pending", "completed", "outcome_unknown"]}, "created_at": {"type": "string", "format": "date-time"}, "response": {"type": "object", "additionalProperties": true}}},
       "HistoryPage": {"type": "object", "required": ["conversation", "turns"], "properties": {"conversation": {"$ref": "#/components/schemas/Conversation"}, "turns": {"type": "array", "items": {"$ref": "#/components/schemas/HistoryTurn"}}, "next_after_sequence": {"type": "integer", "minimum": 1}}},
-      "ChatRequest": {"type": "object", "additionalProperties": false, "required": ["company_id", "message"], "properties": {"company_id": {"type": "string", "format": "uuid"}, "message": {"type": "string", "minLength": 1, "maxLength": 8000}, "card_id": {"type": "string", "minLength": 1, "maxLength": 250}, "revision": {"type": "integer", "minimum": 1, "description": "Allowed only when card_id is provided."}, "context_version": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}, "conversation_id": {"type": "string", "format": "uuid", "description": "Optional owned conversation to append to. Omit to create a new conversation for this turn."}}},
+      "ChatRequest": {"type": "object", "additionalProperties": false, "required": ["company_id", "message"], "properties": {"company_id": {"type": "string", "format": "uuid"}, "message": {"type": "string", "minLength": 1, "maxLength": 8000}, "card_id": {"type": "string", "minLength": 1, "maxLength": 250}, "revision": {"type": "integer", "minimum": 1, "description": "Allowed only when card_id is provided."}, "context_version": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}, "conversation_id": {"type": "string", "format": "uuid", "description": "Optional owned conversation to append to. Omit to create a new conversation for this turn."}, "context_feed_item_id": {"type": "string", "description": "News item UUID (with or without hyphens). Must match the event of any selected card."}, "history": {"type": "array", "maxItems": 20, "description": "Previous turns in chronological order. Send an empty array to start without context.", "items": {"$ref": "#/components/schemas/ChatTurn"}}}},
+      "ChatTurn": {"type": "object", "additionalProperties": false, "required": ["role", "content"], "properties": {"role": {"type": "string", "enum": ["user", "assistant"]}, "content": {"type": "string", "maxLength": 4000}}},
       "ReanalyzeRequest": {"type": "object", "additionalProperties": false, "required": ["company_id", "revision"], "properties": {"company_id": {"type": "string", "format": "uuid"}, "revision": {"type": "integer", "minimum": 1}, "context_version": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}, "instruction": {"type": "string", "minLength": 1, "maxLength": 4000}}},
       "Provenance": {"type": "object", "required": ["company_id", "company_external_id", "bi_context_version", "ml_context_version", "checked_at", "exact_snapshot_guaranteed", "bi_sync_status"], "properties": {"company_id": {"type": "string", "format": "uuid"}, "company_external_id": {"type": "string"}, "bi_context_version": {"type": "string"}, "bi_revision": {"type": "integer"}, "bi_card_id": {"type": "string"}, "ml_context_version": {"type": "string"}, "ml_card_version": {"type": "integer"}, "ml_card_version_before": {"type": "integer"}, "ml_card_version_after": {"type": "integer"}, "checked_at": {"type": "string", "format": "date-time"}, "exact_snapshot_guaranteed": {"type": "boolean", "enum": [false]}, "bi_sync_status": {"type": "string", "enum": ["not_requested", "pending", "synced"]}, "bi_revision_unchanged": {"type": "boolean"}}},
-      "ChatResponse": {"type": "object", "required": ["replyId", "createdAt", "content", "citations", "trace", "provenance", "conversation_id"], "properties": {"replyId": {"type": "string"}, "createdAt": {"type": "string", "format": "date-time"}, "content": {"type": "string"}, "citations": {"type": "array", "items": {"type": "object", "additionalProperties": true}}, "trace": {"type": "object", "additionalProperties": true}, "provenance": {"$ref": "#/components/schemas/Provenance"}, "presentation_sync": {"type": "string", "enum": ["not_requested", "pending", "synced"]}, "conversation_id": {"type": "string", "format": "uuid"}}, "additionalProperties": true},
-      "ReanalyzeResponse": {"type": "object", "required": ["card", "provenance"], "properties": {"card": {"type": "object", "additionalProperties": true}, "provenance": {"$ref": "#/components/schemas/Provenance"}, "presentation_sync": {"type": "string", "enum": ["not_requested", "pending", "synced"]}}, "additionalProperties": false}
+      "ChatResponse": {"type": "object", "required": ["replyId", "createdAt", "content", "citations", "trace", "provenance", "conversation_id"], "properties": {"replyId": {"type": "string"}, "createdAt": {"type": "string", "format": "date-time"}, "content": {"type": "string"}, "citations": {"type": "array", "items": {"type": "object", "additionalProperties": true}}, "trace": {"type": "object", "additionalProperties": true}, "changes": {"type": "object", "additionalProperties": true, "description": "Changes to the card when the chat attempts a rebuild."}, "provenance": {"$ref": "#/components/schemas/Provenance"}, "presentation_sync": {"type": "string", "enum": ["not_requested", "pending", "synced"]}, "conversation_id": {"type": "string", "format": "uuid"}}, "additionalProperties": true},
+      "ReanalyzeResponse": {"type": "object", "required": ["card", "provenance"], "properties": {"card": {"type": "object", "additionalProperties": true}, "changes": {"type": "object", "additionalProperties": true}, "provenance": {"$ref": "#/components/schemas/Provenance"}, "presentation_sync": {"type": "string", "enum": ["not_requested", "pending", "synced"]}}, "additionalProperties": false}
     }
   }
 }`

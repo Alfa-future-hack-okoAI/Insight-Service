@@ -424,6 +424,20 @@ func TestReanalyzeUsesTypedRebuildAndValidatesReturnedVersion(t *testing.T) {
 	}
 }
 
+func TestReanalyzeReturnsMLChangesWhenNoNewVersionWasBuilt(t *testing.T) {
+	service, _, mlReader, auth := newFixtures(t)
+	mlReader.rebuildJSON = json.RawMessage(strings.TrimSuffix(string(cardJSON(7)), "}") +
+		`,"changes":{"rebuilt":false,"from_version":7,"to_version":7,"blocks":{},"channels":[]}}`)
+	input := ReanalyzeRequest{CompanyID: testCompanyID, Revision: 3}
+	result := service.Reanalyze(context.Background(), auth, testCardID, input, "rebuild")
+	if result.Failure != nil || !result.Cache {
+		t.Fatalf("known rebuild outcome was rejected: %+v", result)
+	}
+	if _, ok := result.Value.(map[string]any)["changes"]; !ok {
+		t.Fatal("response lost the top-level changes")
+	}
+}
+
 func TestArchiveCardUsesAuthorizedPresentationCompany(t *testing.T) {
 	service, biReader, mlReader, auth := newFixtures(t)
 	auth.feed.Data.DisplayCompany = json.RawMessage(`{"id":"U_100"}`)

@@ -46,12 +46,14 @@ type Authorization struct {
 }
 
 type ChatRequest struct {
-	CompanyID      string  `json:"company_id"`
-	Message        string  `json:"message"`
-	CardID         *string `json:"card_id,omitempty"`
-	Revision       *int64  `json:"revision,omitempty"`
-	ContextVersion *string `json:"context_version,omitempty"`
-	ConversationID *string `json:"conversation_id,omitempty"`
+	CompanyID         string         `json:"company_id"`
+	Message           string         `json:"message"`
+	CardID            *string        `json:"card_id,omitempty"`
+	Revision          *int64         `json:"revision,omitempty"`
+	ContextVersion    *string        `json:"context_version,omitempty"`
+	ConversationID    *string        `json:"conversation_id,omitempty"`
+	ContextFeedItemID *string        `json:"context_feed_item_id,omitempty"`
+	History           *[]ml.ChatTurn `json:"history,omitempty"`
 }
 
 type ReanalyzeRequest struct {
@@ -159,14 +161,26 @@ func (s *Service) Chat(ctx context.Context, auth *Authorization, request ChatReq
 	if fail != nil {
 		return failed(fail, false)
 	}
-	contextCardID := state.mlCardID
+	var eventID *string
+	if request.ContextFeedItemID != nil {
+		canonicalEvent, _ := parseNewsID(*request.ContextFeedItemID)
+		if state.mlCardEventID != nil {
+			cardEvent, _ := parseNewsID(*state.mlCardEventID)
+			if cardEvent != canonicalEvent {
+				return failed(failure(http.StatusBadRequest, "card_event_mismatch", "The card belongs to a different news item."), false)
+			}
+		}
+		eventID = &canonicalEvent
+	}
 	response, err := s.ml.Chat(ctx, ml.ChatRequest{
-		CompanyID:     state.mlCompanyID,
-		UserID:        auth.UserID,
-		ProfileID:     state.mlProfileID,
-		Role:          auth.Role,
-		Message:       request.Message,
-		ContextCardID: contextCardID,
+		CompanyID:         state.mlCompanyID,
+		UserID:            auth.UserID,
+		ProfileID:         state.mlProfileID,
+		Role:              auth.Role,
+		Message:           request.Message,
+		ContextCardID:     state.mlCardID,
+		ContextFeedItemID: eventID,
+		History:           request.History,
 	}, requestID)
 	if err != nil {
 		if ml.IsOutcomeUnknown(err) {
@@ -214,8 +228,20 @@ func (s *Service) Reanalyze(ctx context.Context, auth *Authorization, cardID str
 	returnedEvent, okEvent := stringField(returnedCard, "event_id")
 	returnedVersion, okVersion := intField(returnedCard, "version")
 	returnedContext, okContext := stringField(returnedCard, "context_version")
+	changes := returnedCard["changes"]
+	var rebuild struct {
+		Rebuilt *bool `json:"rebuilt"`
+	}
+	if !isNullJSON(changes) && json.Unmarshal(changes, &rebuild) != nil {
+		return unknownOutcome()
+	}
+	unchanged := rebuild.Rebuilt != nil && !*rebuild.Rebuilt
+	validVersion := returnedVersion > *state.mlCardVersion
+	if unchanged {
+		validVersion = returnedVersion == *state.mlCardVersion
+	}
 	if !okID || returnedID != *state.mlCardID || !okCompany || returnedCompany != state.mlCompanyID ||
-		!okEvent || returnedEvent != *state.mlCardEventID || !okVersion || returnedVersion <= *state.mlCardVersion ||
+		!okEvent || returnedEvent != *state.mlCardEventID || !okVersion || !validVersion ||
 		!okContext || returnedContext != state.mlContextVersion {
 		return unknownOutcome()
 	}
@@ -228,25 +254,38 @@ func (s *Service) Reanalyze(ctx context.Context, auth *Authorization, cardID str
 		return unknownOutcome()
 	}
 	prov := makeProvenance(auth, state, state.mlCardVersion, &returnedVersion)
-	prov.BISyncStatus = s.refreshPresentation(ctx, auth, requestID)
-	if prov.BISyncStatus == biSyncNotRequested {
-		unchanged := true
-		prov.BIRevisionUnchanged = &unchanged
+	if !unchanged {
+		prov.BISyncStatus = s.refreshPresentation(ctx, auth, requestID)
 	}
-	return Result{Value: map[string]any{
+	if prov.BISyncStatus == biSyncNotRequested {
+		sameRevision := true
+		prov.BIRevisionUnchanged = &sameRevision
+	}
+	payload := map[string]any{
 		"card":              json.RawMessage(cardJSON),
 		"provenance":        prov,
 		"presentation_sync": prov.BISyncStatus,
-	}, Cache: true}
+	}
+	if !isNullJSON(changes) {
+		payload["changes"] = changes
+	}
+	return Result{Value: payload, Cache: true}
 }
 
 func hasPresentationChange(payload map[string]json.RawMessage) bool {
-	for _, field := range []string{"profile", "card", "company"} {
+	for _, field := range []string{"profile", "company"} {
 		if !isNullJSON(payload[field]) {
 			return true
 		}
 	}
-	return false
+	if isNullJSON(payload["card"]) {
+		return false
+	}
+	var changes struct {
+		Rebuilt *bool `json:"rebuilt"`
+	}
+	_ = json.Unmarshal(payload["changes"], &changes)
+	return changes.Rebuilt == nil || *changes.Rebuilt
 }
 
 func (s *Service) refreshPresentation(ctx context.Context, auth *Authorization, requestID string) string {
@@ -272,6 +311,21 @@ func ValidateChatRequest(request ChatRequest) *Failure {
 	}
 	if request.CardID != nil && !validCardID(*request.CardID) {
 		return failure(http.StatusBadRequest, "invalid_card_id", "card_id must be a safe opaque path segment of at most 250 characters.")
+	}
+	if request.ContextFeedItemID != nil {
+		if _, ok := parseNewsID(*request.ContextFeedItemID); !ok {
+			return failure(http.StatusBadRequest, "invalid_context_feed_item_id", "context_feed_item_id must be a UUID.")
+		}
+	}
+	if request.History != nil {
+		if len(*request.History) > 20 {
+			return failure(http.StatusBadRequest, "invalid_history", "history may contain at most 20 turns.")
+		}
+		for _, turn := range *request.History {
+			if (turn.Role != "user" && turn.Role != "assistant") || !utf8.ValidString(turn.Content) || utf8.RuneCountInString(turn.Content) > 4000 {
+				return failure(http.StatusBadRequest, "invalid_history", "Each turn requires a user or assistant role and content of at most 4000 characters.")
+			}
+		}
 	}
 	if request.ConversationID != nil {
 		if _, ok := parseUUID(*request.ConversationID); !ok {
@@ -676,6 +730,13 @@ func validCardID(value string) bool {
 		}
 	}
 	return true
+}
+
+func parseNewsID(value string) (string, bool) {
+	if len(value) == 32 {
+		value = value[:8] + "-" + value[8:12] + "-" + value[12:16] + "-" + value[16:20] + "-" + value[20:]
+	}
+	return parseUUID(value)
 }
 
 func parseUUID(value string) (string, bool) {
