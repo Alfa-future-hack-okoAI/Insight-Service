@@ -289,7 +289,7 @@ func validateDigestSnapshot(raw json.RawMessage, messageID string) error {
 	if len(raw) == 0 {
 		return errors.New("digest is required")
 	}
-	allowed := []string{"messageId", "createdAt", "greeting", "triggers", "businessImpact", "recommendedActions"}
+	allowed := []string{"messageId", "createdAt", "greeting", "triggers", "businessImpact", "recommendedActions", "entry"}
 	var digest struct {
 		MessageID          string          `json:"messageId"`
 		CreatedAt          string          `json:"createdAt"`
@@ -297,6 +297,7 @@ func validateDigestSnapshot(raw json.RawMessage, messageID string) error {
 		Triggers           json.RawMessage `json:"triggers"`
 		BusinessImpact     json.RawMessage `json:"businessImpact"`
 		RecommendedActions json.RawMessage `json:"recommendedActions"`
+		Entry              json.RawMessage `json:"entry"`
 	}
 	if err := strictjson.DecodeObject(raw, allowed, &digest); err != nil {
 		return errors.New("digest must match the supported snapshot shape")
@@ -345,6 +346,9 @@ func validateDigestSnapshot(raw json.RawMessage, messageID string) error {
 			}
 		}
 	}
+	if err := validateDigestEntry(digest.Entry); err != nil {
+		return err
+	}
 	var impacts, actions []string
 	if !isJSONArray(digest.BusinessImpact) || json.Unmarshal(digest.BusinessImpact, &impacts) != nil || !isJSONArray(digest.RecommendedActions) || json.Unmarshal(digest.RecommendedActions, &actions) != nil {
 		return errors.New("digest.businessImpact and recommendedActions must be arrays of strings")
@@ -352,6 +356,38 @@ func validateDigestSnapshot(raw json.RawMessage, messageID string) error {
 	for _, value := range append(impacts, actions...) {
 		if !utf8.ValidString(value) {
 			return errors.New("digest text values must be valid UTF-8")
+		}
+	}
+	return nil
+}
+
+// validateDigestEntry checks the optional two-sentence entry from BI: risks and opportunities,
+// each with text (string or null) and the cards it summarizes.
+func validateDigestEntry(raw json.RawMessage) error {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var entry map[string]struct {
+		Text  *string `json:"text"`
+		Cards []struct {
+			CardID string `json:"cardId"`
+		} `json:"cards"`
+	}
+	if err := json.Unmarshal(raw, &entry); err != nil {
+		return errors.New("digest.entry must be an object with risks and opportunities")
+	}
+	for _, side := range []string{"risks", "opportunities"} {
+		part, ok := entry[side]
+		if !ok || part.Cards == nil {
+			return errors.New("digest.entry requires risks and opportunities with cards")
+		}
+		if part.Text != nil && !utf8.ValidString(*part.Text) {
+			return errors.New("digest text values must be valid UTF-8")
+		}
+		for _, card := range part.Cards {
+			if strings.TrimSpace(card.CardID) == "" {
+				return errors.New("each digest entry card requires cardId")
+			}
 		}
 	}
 	return nil
