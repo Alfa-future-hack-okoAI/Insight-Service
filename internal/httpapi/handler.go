@@ -35,16 +35,17 @@ const (
 )
 
 type Handler struct {
-	bi                bi.Reader
-	ml                ml.Reader
-	application       *app.Service
-	store             conversation.ConversationStore
-	maxJSONBytes      int64
-	maxHistoryBytes   int64
-	dbTimeout         time.Duration
-	operationDeadline time.Duration
-	operationWait     time.Duration
-	mux               *http.ServeMux
+	bi                 bi.Reader
+	ml                 ml.Reader
+	application        *app.Service
+	store              conversation.ConversationStore
+	maxJSONBytes       int64
+	maxHistoryBytes    int64
+	dbTimeout          time.Duration
+	operationDeadline  time.Duration
+	operationWait      time.Duration
+	digestServiceToken string
+	mux                *http.ServeMux
 }
 
 type requestIDKey struct{}
@@ -60,6 +61,10 @@ type apiError struct {
 }
 
 func NewWithStore(reader bi.Reader, model ml.Reader, persistence conversation.ConversationStore, maxJSONBytes, maxHistoryBytes int64, dbTimeout, operationDeadline time.Duration) *Handler {
+	return NewWithStoreAndDigestToken(reader, model, persistence, maxJSONBytes, maxHistoryBytes, dbTimeout, operationDeadline, "")
+}
+
+func NewWithStoreAndDigestToken(reader bi.Reader, model ml.Reader, persistence conversation.ConversationStore, maxJSONBytes, maxHistoryBytes int64, dbTimeout, operationDeadline time.Duration, digestServiceToken string) *Handler {
 	if maxJSONBytes < 1 {
 		maxJSONBytes = defaultMaxRequestJSONBytes
 	}
@@ -75,7 +80,8 @@ func NewWithStore(reader bi.Reader, model ml.Reader, persistence conversation.Co
 	h := &Handler{
 		bi: reader, ml: model, application: app.New(reader, model), store: persistence,
 		maxJSONBytes: maxJSONBytes, maxHistoryBytes: maxHistoryBytes, dbTimeout: dbTimeout,
-		operationDeadline: operationDeadline, operationWait: defaultOperationWait, mux: http.NewServeMux(),
+		operationDeadline: operationDeadline, operationWait: defaultOperationWait, digestServiceToken: digestServiceToken,
+		mux: http.NewServeMux(),
 	}
 	h.mux.HandleFunc("GET /healthz", h.health)
 	h.mux.HandleFunc("GET /readyz", h.ready)
@@ -86,9 +92,12 @@ func NewWithStore(reader bi.Reader, model ml.Reader, persistence conversation.Co
 	h.mux.Handle("GET /v1/cards/{card_id}", h.protected(http.HandlerFunc(h.card)))
 	h.mux.Handle("GET /v1/companies/{company_uuid}/contexts/{context_version}", h.protected(http.HandlerFunc(h.companyContext)))
 	h.mux.Handle("POST /v1/conversations", h.protected(http.HandlerFunc(h.createConversation)))
+	h.mux.Handle("PUT /v1/conversations/default", h.protected(http.HandlerFunc(h.defaultConversation)))
 	h.mux.Handle("GET /v1/conversations", h.protected(http.HandlerFunc(h.listConversations)))
 	h.mux.Handle("GET /v1/conversations/{conversation_id}", h.protected(http.HandlerFunc(h.getConversation)))
 	h.mux.Handle("GET /v1/conversations/{conversation_id}/history", h.protected(http.HandlerFunc(h.conversationHistory)))
+	h.mux.Handle("GET /v1/conversations/{conversation_id}/timeline", h.protected(http.HandlerFunc(h.conversationTimeline)))
+	h.mux.HandleFunc("PUT /internal/v1/digest-releases/{message_id}", h.releaseDigest)
 	if model != nil {
 		h.mux.Handle("POST /v1/chat", h.protected(http.HandlerFunc(h.chat)))
 		h.mux.Handle("POST /v1/cards/{card_id}/reanalyze", h.protected(http.HandlerFunc(h.reanalyze)))
@@ -1092,6 +1101,15 @@ const openAPIDocument = `{
         "responses": {"200": {"description": "Conversation page", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ConversationPage"}}}}, "400": {"description": "Invalid query"}, "401": {"description": "Bearer required"}, "403": {"description": "BI denied current membership"}, "503": {"description": "Conversation storage unavailable"}}
       }
     },
+    "/v1/conversations/default": {
+      "put": {
+        "summary": "Select the default owned conversation",
+        "description": "Returns the existing default or creates one. On first selection, reuses the most recently updated conversation for the verified user/company/BI role when available.",
+        "security": [{"BearerAuth": []}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateConversationRequest"}}}},
+        "responses": {"200": {"description": "Default conversation metadata", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Conversation"}}}}, "400": {"description": "Invalid request"}, "401": {"description": "Bearer required"}, "403": {"description": "BI denied current membership"}, "503": {"description": "Conversation storage unavailable"}}
+      }
+    },
     "/v1/conversations/{conversation_id}": {
       "get": {
         "summary": "Read owned conversation metadata",
@@ -1107,6 +1125,25 @@ const openAPIDocument = `{
         "security": [{"BearerAuth": []}],
         "parameters": [{"name": "conversation_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}, {"name": "company_id", "in": "query", "required": true, "schema": {"type": "string", "format": "uuid"}}, {"name": "after_sequence", "in": "query", "schema": {"type": "integer", "minimum": 0}}, {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}}],
         "responses": {"200": {"description": "Ordered turn page", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/HistoryPage"}}}}, "401": {"description": "Bearer required"}, "403": {"description": "BI denied current membership"}, "404": {"description": "Conversation is missing or not owned by current BI identity/role"}, "413": {"description": "One stored turn exceeds the configured page byte limit"}, "503": {"description": "Conversation storage unavailable"}}
+      }
+    },
+    "/v1/conversations/{conversation_id}/timeline": {
+      "get": {
+        "summary": "Read the shared conversation and digest timeline",
+        "description": "Returns ascending sequence items. Cursors are opaque and scoped to the authorized owner and conversation. A before request preserves the next cursor and hasMoreNewer state.",
+        "security": [{"BearerAuth": []}],
+        "parameters": [{"name": "conversation_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}, {"name": "company_id", "in": "query", "required": true, "schema": {"type": "string", "format": "uuid"}}, {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20}}, {"name": "after", "in": "query", "schema": {"type": "string", "description": "Opaque cursor for newer events"}}, {"name": "before", "in": "query", "schema": {"type": "string", "description": "Opaque cursor for older events"}}],
+        "responses": {"200": {"description": "Mixed turn and digest timeline page", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TimelinePage"}}}}, "400": {"description": "Invalid query or cursor"}, "401": {"description": "Bearer required"}, "403": {"description": "BI denied current membership"}, "404": {"description": "Conversation is missing or not owned by current BI identity/role"}, "413": {"description": "One stored timeline item exceeds the configured page byte limit"}, "503": {"description": "Conversation storage unavailable"}}
+      }
+    },
+    "/internal/v1/digest-releases/{message_id}": {
+      "put": {
+        "summary": "Persist an immutable BI digest release",
+        "description": "Private service-network route. Identical replay returns its prior sequence; changed payload or owner conflicts. Public API-Gateway strips X-Service-Key.",
+        "security": [{"DigestServiceKey": []}],
+        "parameters": [{"name": "message_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DigestReleaseRequest"}}}},
+        "responses": {"200": {"description": "Stored release identity and shared sequence", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DigestReleaseResult"}}}}, "400": {"description": "Invalid request or digest snapshot"}, "401": {"description": "Missing, invalid, or unconfigured service key"}, "409": {"description": "Digest message ID was replayed with a different payload or owner"}, "503": {"description": "Conversation storage unavailable"}}
       }
     },
     "/v1/chat": {
@@ -1137,7 +1174,7 @@ const openAPIDocument = `{
     }
   },
   "components": {
-    "securitySchemes": {"BearerAuth": {"type": "http", "scheme": "bearer", "bearerFormat": "JWT"}},
+    "securitySchemes": {"BearerAuth": {"type": "http", "scheme": "bearer", "bearerFormat": "JWT"}, "DigestServiceKey": {"type": "apiKey", "in": "header", "name": "X-Service-Key"}},
     "parameters": {"IdempotencyKey": {"name": "Idempotency-Key", "in": "header", "required": true, "schema": {"type": "string", "format": "uuid"}}},
     "schemas": {
       "CreateConversationRequest": {"type": "object", "additionalProperties": false, "required": ["company_id"], "properties": {"company_id": {"type": "string", "format": "uuid"}}},
@@ -1145,6 +1182,11 @@ const openAPIDocument = `{
       "ConversationPage": {"type": "object", "required": ["items"], "properties": {"items": {"type": "array", "items": {"$ref": "#/components/schemas/Conversation"}}, "next_cursor": {"type": "string"}}},
       "HistoryTurn": {"type": "object", "required": ["sequence", "message", "status", "created_at"], "properties": {"sequence": {"type": "integer", "minimum": 1}, "message": {"type": "string"}, "card_id": {"type": "string"}, "revision": {"type": "integer"}, "context_version": {"type": "string"}, "status": {"type": "string", "enum": ["pending", "completed", "outcome_unknown"]}, "created_at": {"type": "string", "format": "date-time"}, "response": {"type": "object", "additionalProperties": true}}},
       "HistoryPage": {"type": "object", "required": ["conversation", "turns"], "properties": {"conversation": {"$ref": "#/components/schemas/Conversation"}, "turns": {"type": "array", "items": {"$ref": "#/components/schemas/HistoryTurn"}}, "next_after_sequence": {"type": "integer", "minimum": 1}}},
+      "TimelineTurn": {"type": "object", "required": ["idempotency_key", "message", "created_at", "status"], "properties": {"idempotency_key": {"type": "string", "format": "uuid"}, "message": {"type": "string"}, "created_at": {"type": "string", "format": "date-time"}, "status": {"type": "string", "enum": ["pending", "completed", "outcome_unknown"]}, "response": {"type": "object", "additionalProperties": true}}},
+      "TimelineItem": {"type": "object", "required": ["kind", "sequence"], "properties": {"kind": {"type": "string", "enum": ["turn", "digest"]}, "sequence": {"type": "integer", "minimum": 1}, "turn": {"$ref": "#/components/schemas/TimelineTurn"}, "digest": {"type": "object", "additionalProperties": true}}},
+      "TimelinePage": {"type": "object", "required": ["items", "nextCursor", "previousCursor", "hasMoreNewer"], "properties": {"items": {"type": "array", "items": {"$ref": "#/components/schemas/TimelineItem"}}, "nextCursor": {"type": "string"}, "previousCursor": {"type": "string", "nullable": true}, "hasMoreNewer": {"type": "boolean"}}},
+      "DigestReleaseRequest": {"type": "object", "additionalProperties": false, "required": ["company_id", "user_id", "role", "digest"], "properties": {"company_id": {"type": "string", "format": "uuid"}, "user_id": {"type": "string", "format": "uuid"}, "role": {"type": "string"}, "digest": {"type": "object", "additionalProperties": true}}},
+      "DigestReleaseResult": {"type": "object", "required": ["conversation_id", "sequence", "messageId"], "properties": {"conversation_id": {"type": "string", "format": "uuid"}, "sequence": {"type": "integer", "minimum": 1}, "messageId": {"type": "string", "format": "uuid"}}},
       "ChatRequest": {"type": "object", "additionalProperties": false, "required": ["company_id", "message"], "properties": {"company_id": {"type": "string", "format": "uuid"}, "message": {"type": "string", "minLength": 1, "maxLength": 8000}, "card_id": {"type": "string", "minLength": 1, "maxLength": 250}, "revision": {"type": "integer", "minimum": 1, "description": "Allowed only when card_id is provided."}, "context_version": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}, "conversation_id": {"type": "string", "format": "uuid", "description": "Optional owned conversation to append to. Omit to create a new conversation for this turn."}, "context_feed_item_id": {"type": "string", "description": "News item UUID (with or without hyphens). Must match the event of any selected card."}, "history": {"type": "array", "maxItems": 20, "description": "Previous turns in chronological order. Send an empty array to start without context.", "items": {"$ref": "#/components/schemas/ChatTurn"}}}},
       "ChatTurn": {"type": "object", "additionalProperties": false, "required": ["role", "content"], "properties": {"role": {"type": "string", "enum": ["user", "assistant"]}, "content": {"type": "string", "maxLength": 4000}}},
       "ReanalyzeRequest": {"type": "object", "additionalProperties": false, "required": ["company_id", "revision"], "properties": {"company_id": {"type": "string", "format": "uuid"}, "revision": {"type": "integer", "minimum": 1}, "context_version": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}, "instruction": {"type": "string", "minLength": 1, "maxLength": 4000}}},

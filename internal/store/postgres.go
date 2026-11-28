@@ -19,9 +19,14 @@ import (
 )
 
 const (
-	migrationVersion = 1
+	migrationVersion = 2
 	advisoryLockKey  = int64(0x494e5349474854)
 )
+
+var migrationFiles = []string{
+	"migrations/0001_conversation_history.sql",
+	"migrations/0002_conversation_timeline.sql",
+}
 
 //go:embed migrations/*.sql
 var migrations embed.FS
@@ -82,6 +87,235 @@ func (p *Postgres) Close() { p.pool.Close() }
 
 func (p *Postgres) Ping(ctx context.Context) error { return p.pool.Ping(ctx) }
 
+func (p *Postgres) GetOrCreateDefault(ctx context.Context, owner conversation.Owner) (conversation.Metadata, error) {
+	tx, err := p.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return conversation.Metadata{}, err
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if err := lockOwnerScope(ctx, tx, owner); err != nil {
+		return conversation.Metadata{}, err
+	}
+	item, _, err := getOrCreateDefaultTx(ctx, tx, owner)
+	if err != nil {
+		return conversation.Metadata{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return conversation.Metadata{}, err
+	}
+	return item, nil
+}
+
+func (p *Postgres) ReleaseDigest(ctx context.Context, request conversation.DigestReleaseRequest) (conversation.DigestReleaseResult, error) {
+	if request.MessageID == "" || request.Owner.CompanyID == "" || request.Owner.UserID == "" || request.Owner.Role == "" || len(request.Digest) == 0 || !json.Valid(request.Digest) {
+		return conversation.DigestReleaseResult{}, errors.New("invalid digest release request")
+	}
+	tx, err := p.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return conversation.DigestReleaseResult{}, err
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "digest-message:"+request.MessageID); err != nil {
+		return conversation.DigestReleaseResult{}, err
+	}
+	var existing conversation.DigestReleaseResult
+	var companyID, userID, role string
+	var sameDigest bool
+	err = tx.QueryRow(ctx, `SELECT conversation_id::text, sequence, message_id::text, company_id::text,
+		owner_user_id, owner_role, digest = $2::jsonb
+		FROM digest_releases WHERE message_id=$1`, request.MessageID, string(request.Digest)).Scan(
+		&existing.ConversationID, &existing.Sequence, &existing.MessageID, &companyID, &userID, &role, &sameDigest)
+	if err == nil {
+		if companyID != request.Owner.CompanyID || userID != request.Owner.UserID || role != request.Owner.Role || !sameDigest {
+			return conversation.DigestReleaseResult{}, conversation.ErrDigestConflict
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return conversation.DigestReleaseResult{}, err
+		}
+		return existing, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return conversation.DigestReleaseResult{}, err
+	}
+	if err := lockOwnerScope(ctx, tx, request.Owner); err != nil {
+		return conversation.DigestReleaseResult{}, err
+	}
+	metadata, _, err := getOrCreateDefaultTx(ctx, tx, request.Owner)
+	if err != nil {
+		return conversation.DigestReleaseResult{}, err
+	}
+	var sequence int64
+	err = tx.QueryRow(ctx, `UPDATE conversations
+		SET next_sequence=next_sequence+1, updated_at=clock_timestamp()
+		WHERE id=$1 AND company_id=$2 AND owner_user_id=$3 AND owner_role=$4
+		RETURNING next_sequence-1`, metadata.ID, request.Owner.CompanyID, request.Owner.UserID, request.Owner.Role).Scan(&sequence)
+	if err != nil {
+		return conversation.DigestReleaseResult{}, err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO digest_releases (
+		message_id, conversation_id, company_id, owner_user_id, owner_role, sequence, digest
+	) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb)`, request.MessageID, metadata.ID, request.Owner.CompanyID, request.Owner.UserID, request.Owner.Role, sequence, string(request.Digest)); err != nil {
+		return conversation.DigestReleaseResult{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return conversation.DigestReleaseResult{}, err
+	}
+	return conversation.DigestReleaseResult{ConversationID: metadata.ID, Sequence: sequence, MessageID: request.MessageID}, nil
+}
+
+func lockOwnerScope(ctx context.Context, tx pgx.Tx, owner conversation.Owner) error {
+	key := fmt.Sprintf("conversation-default:%d:%s%d:%s%d:%s", len(owner.CompanyID), owner.CompanyID, len(owner.UserID), owner.UserID, len(owner.Role), owner.Role)
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, key)
+	return err
+}
+
+func getOrCreateDefaultTx(ctx context.Context, tx pgx.Tx, owner conversation.Owner) (conversation.Metadata, bool, error) {
+	var item conversation.Metadata
+	err := tx.QueryRow(ctx, `SELECT c.id::text, c.company_id::text, c.created_at, c.updated_at
+		FROM conversation_defaults d JOIN conversations c ON c.id=d.conversation_id
+		WHERE d.company_id=$1 AND d.owner_user_id=$2 AND d.owner_role=$3`, owner.CompanyID, owner.UserID, owner.Role).
+		Scan(&item.ID, &item.CompanyID, &item.CreatedAt, &item.UpdatedAt)
+	if err == nil {
+		return item, false, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return conversation.Metadata{}, false, err
+	}
+	err = tx.QueryRow(ctx, `SELECT id::text, company_id::text, created_at, updated_at
+		FROM conversations WHERE company_id=$1 AND owner_user_id=$2 AND owner_role=$3
+		ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT 1 FOR UPDATE`, owner.CompanyID, owner.UserID, owner.Role).
+		Scan(&item.ID, &item.CompanyID, &item.CreatedAt, &item.UpdatedAt)
+	created := false
+	if errors.Is(err, pgx.ErrNoRows) {
+		id, idErr := newUUID()
+		if idErr != nil {
+			return conversation.Metadata{}, false, idErr
+		}
+		item, err = insertConversation(ctx, tx, id, owner)
+		if err != nil {
+			return conversation.Metadata{}, false, err
+		}
+		created = true
+	} else if err != nil {
+		return conversation.Metadata{}, false, err
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO conversation_defaults (company_id, owner_user_id, owner_role, conversation_id)
+		VALUES ($1,$2,$3,$4)`, owner.CompanyID, owner.UserID, owner.Role, item.ID)
+	if err != nil {
+		return conversation.Metadata{}, false, err
+	}
+	return item, created, nil
+}
+
+func (p *Postgres) Timeline(ctx context.Context, id string, owner conversation.Owner, query conversation.TimelineQuery) (conversation.TimelinePage, error) {
+	if query.Limit < 1 || query.Limit > 100 || query.MaxBytes < 1 || query.Sequence < 0 {
+		return conversation.TimelinePage{}, errors.New("invalid timeline page bounds")
+	}
+	if query.Direction != conversation.TimelineLatest && query.Direction != conversation.TimelineAfter && query.Direction != conversation.TimelineBefore {
+		return conversation.TimelinePage{}, errors.New("invalid timeline direction")
+	}
+	_, found, err := p.Get(ctx, id, owner)
+	if err != nil {
+		return conversation.TimelinePage{}, err
+	}
+	if !found {
+		return conversation.TimelinePage{}, nil
+	}
+	if err := p.recoverExpiredTurns(ctx, id, owner); err != nil {
+		return conversation.TimelinePage{}, err
+	}
+	filter := "WHERE sequence > $2"
+	order := "ASC"
+	switch query.Direction {
+	case conversation.TimelineAfter:
+	case conversation.TimelineBefore:
+		filter = "WHERE sequence < $2"
+		order = "DESC"
+	case conversation.TimelineLatest:
+		order = "DESC"
+	}
+	rows, err := p.pool.Query(ctx, `SELECT sequence, kind, turn, digest FROM (
+		SELECT t.sequence, 'turn'::text AS kind,
+			jsonb_strip_nulls(jsonb_build_object(
+				'idempotency_key', o.idempotency_key::text,
+				'message', t.message,
+				'created_at', t.created_at,
+				'status', t.status,
+				'response', CASE WHEN o.state='succeeded' THEN convert_from(o.response_body, 'UTF8')::jsonb END
+			)) AS turn,
+			NULL::jsonb AS digest
+		FROM chat_turns t JOIN operations o ON o.idempotency_key=t.operation_key
+		WHERE t.conversation_id=$1
+		UNION ALL
+		SELECT d.sequence, 'digest'::text AS kind, NULL::jsonb AS turn, d.digest
+		FROM digest_releases d WHERE d.conversation_id=$1
+	) events `+filter+` ORDER BY sequence `+order+` LIMIT $3`, id, query.Sequence, query.Limit+1)
+	if err != nil {
+		return conversation.TimelinePage{}, err
+	}
+	defer rows.Close()
+	page := conversation.TimelinePage{Items: make([]conversation.TimelineItem, 0, query.Limit)}
+	for rows.Next() {
+		var sequence int64
+		var kind string
+		var turnBody, digestBody []byte
+		if err := rows.Scan(&sequence, &kind, &turnBody, &digestBody); err != nil {
+			return conversation.TimelinePage{}, err
+		}
+		if len(page.Items) == query.Limit {
+			page.HasMore = true
+			break
+		}
+		item := conversation.TimelineItem{Kind: kind, Sequence: sequence}
+		switch kind {
+		case "turn":
+			var turn conversation.TimelineTurn
+			if err := json.Unmarshal(turnBody, &turn); err != nil {
+				return conversation.TimelinePage{}, errors.New("stored timeline turn is invalid JSON")
+			}
+			item.Turn = &turn
+		case "digest":
+			if !json.Valid(digestBody) {
+				return conversation.TimelinePage{}, errors.New("stored digest snapshot is invalid JSON")
+			}
+			item.Digest = append(json.RawMessage(nil), digestBody...)
+		default:
+			return conversation.TimelinePage{}, errors.New("stored timeline item has an unknown kind")
+		}
+		candidate := append(page.Items, item)
+		encoded, err := encodeJSONNoEscape(candidate)
+		if err != nil {
+			return conversation.TimelinePage{}, err
+		}
+		if int64(len(encoded))+2048 > query.MaxBytes {
+			if len(page.Items) == 0 {
+				return conversation.TimelinePage{}, conversation.ErrTimelineItemTooLarge
+			}
+			page.HasMore = true
+			break
+		}
+		page.Items = append(page.Items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return conversation.TimelinePage{}, err
+	}
+	if query.Direction == conversation.TimelineLatest || query.Direction == conversation.TimelineBefore {
+		for left, right := 0, len(page.Items)-1; left < right; left, right = left+1, right-1 {
+			page.Items[left], page.Items[right] = page.Items[right], page.Items[left]
+		}
+		page.HasOlder = page.HasMore
+	} else if len(page.Items) > 0 {
+		first := page.Items[0].Sequence
+		err := p.pool.QueryRow(ctx, `SELECT
+			EXISTS (SELECT 1 FROM chat_turns WHERE conversation_id=$1 AND sequence<$2)
+			OR EXISTS (SELECT 1 FROM digest_releases WHERE conversation_id=$1 AND sequence<$2)`, id, first).Scan(&page.HasOlder)
+		if err != nil {
+			return conversation.TimelinePage{}, err
+		}
+	}
+	return page, nil
+}
+
 func (p *Postgres) Migrate(ctx context.Context) error {
 	tx, err := p.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
@@ -108,21 +342,26 @@ func (p *Postgres) Migrate(ctx context.Context) error {
 	if current == migrationVersion {
 		return tx.Commit(ctx)
 	}
-	source, err := migrations.ReadFile("migrations/0001_conversation_history.sql")
-	if err != nil {
-		return err
-	}
-	for _, statement := range strings.Split(string(source), ";") {
-		statement = strings.TrimSpace(statement)
-		if statement == "" {
-			continue
+	for version := current + 1; version <= migrationVersion; version++ {
+		if version < 1 || version > len(migrationFiles) {
+			return fmt.Errorf("migration %d is not available", version)
 		}
-		if _, err := tx.Exec(ctx, statement); err != nil {
+		source, err := migrations.ReadFile(migrationFiles[version-1])
+		if err != nil {
 			return err
 		}
-	}
-	if _, err := tx.Exec(ctx, `INSERT INTO insight_schema_migrations (version) VALUES ($1)`, migrationVersion); err != nil {
-		return err
+		for _, statement := range strings.Split(string(source), ";") {
+			statement = strings.TrimSpace(statement)
+			if statement == "" {
+				continue
+			}
+			if _, err := tx.Exec(ctx, statement); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO insight_schema_migrations (version) VALUES ($1)`, version); err != nil {
+			return err
+		}
 	}
 	return tx.Commit(ctx)
 }

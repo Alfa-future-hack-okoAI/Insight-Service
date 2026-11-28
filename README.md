@@ -1,8 +1,8 @@
 # Insight-Service
 
-Insight-Service is an internal Go service for authorized BI reads, a stateless ML chat/reanalysis adapter, and durable conversation history. Conversation history persists in PostgreSQL across restarts but is not sent to ML as chat context.
+Insight-Service is an internal Go service for authorized BI reads, a stateless ML chat/reanalysis adapter, and a durable shared conversation/digest timeline. Timeline and history data persist in PostgreSQL across restarts but are not sent to ML as chat context.
 
-The service listens on `:8082` by default. API-Gateway exposes it to a browser at `http://localhost:8088/api/insight-service` and strips that prefix before forwarding. Direct Insight requests require one Bearer token; browser CORS is handled by Gateway. Insight forwards the Bearer to BI for authorization and does not call Account, Keycloak, or an LLM provider directly.
+The service listens on `:8082` by default. API-Gateway exposes browser routes at `http://localhost:8088/api/insight-service` and strips that prefix before forwarding. Browser routes require one Bearer token; the private digest release route uses `X-Service-Key` and is not exposed through Gateway. Insight forwards the Bearer to BI for authorization and does not call Account, Keycloak, or an LLM provider directly.
 
 ## Quickstart with Docker Compose
 
@@ -27,7 +27,7 @@ export ML_URL='http://localhost:8090'
 go run ./cmd/insight
 ```
 
-`DATABASE_URL`, `BI_URL`, and `ML_URL` are required. There is no in-memory production fallback. On startup, Insight applies its versioned PostgreSQL migration under an advisory lock.
+`DATABASE_URL`, `BI_URL`, and `ML_URL` are required. `DIGEST_SERVICE_TOKEN` enables the private BI digest release route; leave it empty to deny digest releases. There is no in-memory production fallback. On startup, Insight applies its versioned PostgreSQL migration under an advisory lock.
 
 Liveness is available at `GET /healthz`; `GET /readyz` checks PostgreSQL and bounded BI/ML metadata probes. The live OpenAPI document is at `/openapi.json` (also `/openapi`); `/docs` links to it.
 

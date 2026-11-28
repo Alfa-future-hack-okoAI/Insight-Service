@@ -32,7 +32,7 @@ func main() {
 		log.Fatal(err)
 	}
 	defer db.Close()
-	handler := httpapi.NewWithStore(
+	handler := httpapi.NewWithStoreAndDigestToken(
 		bi.NewClient(cfg.BIURL, cfg.HTTPTimeout, cfg.MaxJSONBytes),
 		ml.NewClient(cfg.MLURL, cfg.MLTimeout, cfg.MaxJSONBytes),
 		db,
@@ -40,6 +40,7 @@ func main() {
 		cfg.MaxHistoryBytes,
 		cfg.DBTimeout,
 		cfg.MLTimeout+cfg.DBTimeout+5*time.Second,
+		cfg.DigestServiceToken,
 	)
 
 	server := &http.Server{

@@ -8,6 +8,8 @@ import (
 )
 
 var ErrHistoryItemTooLarge = errors.New("a single history turn exceeds the configured response limit")
+var ErrTimelineItemTooLarge = errors.New("a single timeline item exceeds the configured response limit")
+var ErrDigestConflict = errors.New("digest message ID was already released with a different payload")
 
 type Owner struct {
 	UserID    string
@@ -54,6 +56,54 @@ type HistoryPage struct {
 	Conversation Metadata `json:"conversation"`
 	Turns        []Turn   `json:"turns"`
 	NextAfter    *int64   `json:"next_after_sequence,omitempty"`
+}
+
+type TimelineTurn struct {
+	IdempotencyKey string          `json:"idempotency_key"`
+	Message        string          `json:"message"`
+	CreatedAt      time.Time       `json:"created_at"`
+	Status         string          `json:"status"`
+	Response       json.RawMessage `json:"response,omitempty"`
+}
+
+type TimelineItem struct {
+	Kind     string          `json:"kind"`
+	Sequence int64           `json:"sequence"`
+	Turn     *TimelineTurn   `json:"turn,omitempty"`
+	Digest   json.RawMessage `json:"digest,omitempty"`
+}
+
+type TimelineDirection string
+
+const (
+	TimelineLatest TimelineDirection = "latest"
+	TimelineAfter  TimelineDirection = "after"
+	TimelineBefore TimelineDirection = "before"
+)
+
+type TimelineQuery struct {
+	Direction TimelineDirection
+	Sequence  int64
+	Limit     int
+	MaxBytes  int64
+}
+
+type TimelinePage struct {
+	Items    []TimelineItem
+	HasMore  bool
+	HasOlder bool
+}
+
+type DigestReleaseRequest struct {
+	MessageID string
+	Owner     Owner
+	Digest    json.RawMessage
+}
+
+type DigestReleaseResult struct {
+	ConversationID string `json:"conversation_id"`
+	Sequence       int64  `json:"sequence"`
+	MessageID      string `json:"messageId"`
 }
 
 type Kind string
@@ -121,6 +171,9 @@ type CreateRequest struct {
 type ConversationStore interface {
 	Ping(context.Context) error
 	CreateConversation(context.Context, CreateRequest) (OperationResult, error)
+	GetOrCreateDefault(context.Context, Owner) (Metadata, error)
+	ReleaseDigest(context.Context, DigestReleaseRequest) (DigestReleaseResult, error)
+	Timeline(context.Context, string, Owner, TimelineQuery) (TimelinePage, error)
 	Reserve(context.Context, OperationRequest) (OperationResult, error)
 	Finalize(context.Context, string, string, Response, State) (bool, error)
 	Abort(context.Context, string, string) (bool, error)

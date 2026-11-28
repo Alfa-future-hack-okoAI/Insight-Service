@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"net/url"
 	"os"
 	"strings"
@@ -248,6 +249,80 @@ func TestPostgresGlobalLedgerAndConcurrentTurnSequences(t *testing.T) {
 	chatConflict, err := db.Lookup(ctx, createKey, owner, testDigest, conversation.KindChat)
 	if err != nil || chatConflict.Disposition != conversation.Conflict {
 		t.Fatalf("conversation-create key was reusable for chat: result=%+v err=%v", chatConflict, err)
+	}
+}
+
+func TestPostgresDigestAndChatShareSequenceAndReplayWithoutGap(t *testing.T) {
+	baseURL, schema, drop := isolatedSchema(t)
+	defer drop()
+	db, err := Open(context.Background(), withSearchPath(t, baseURL, schema), PoolConfig{Timeout: 5 * time.Second, MaxConns: 10})
+	if err != nil {
+		t.Fatal("test store open failed")
+	}
+	defer db.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	owner := testOwner()
+	firstID := "00000000-0000-4000-8000-000000000100"
+	secondID := "00000000-0000-4000-8000-000000000200"
+	for _, id := range []string{firstID, secondID} {
+		if _, err := db.pool.Exec(ctx, `INSERT INTO conversations (id, company_id, owner_user_id, owner_role, created_at, updated_at)
+			VALUES ($1,$2,$3,$4,'2026-11-20T00:00:00Z','2026-11-21T00:00:00Z')`, id, owner.CompanyID, owner.UserID, owner.Role); err != nil {
+			t.Fatal("conversation fixture insert failed")
+		}
+	}
+	defaultConversation, err := db.GetOrCreateDefault(ctx, owner)
+	if err != nil || defaultConversation.ID != secondID {
+		t.Fatalf("default selection did not use stable ID tie-break: conversation=%+v err=%v", defaultConversation, err)
+	}
+	firstTurnKey := testUUID(t)
+	reserveTestTurn(t, db, owner, defaultConversation.ID, firstTurnKey, 30*time.Millisecond)
+	messageID := testUUID(t)
+	digest := json.RawMessage(`{"messageId":"` + messageID + `","createdAt":"2026-11-28T08:30:00Z","greeting":"saved snapshot","triggers":[],"businessImpact":[],"recommendedActions":[],"futureField":{"preserved":true}}`)
+	released, err := db.ReleaseDigest(ctx, conversation.DigestReleaseRequest{MessageID: messageID, Owner: owner, Digest: digest})
+	if err != nil || released.ConversationID != defaultConversation.ID || released.Sequence != 2 {
+		t.Fatalf("digest was not appended after existing chat history: result=%+v err=%v", released, err)
+	}
+	replay, err := db.ReleaseDigest(ctx, conversation.DigestReleaseRequest{MessageID: messageID, Owner: owner, Digest: digest})
+	if err != nil || replay != released {
+		t.Fatalf("identical digest replay changed its stored sequence: first=%+v replay=%+v err=%v", released, replay, err)
+	}
+	if _, err := db.ReleaseDigest(ctx, conversation.DigestReleaseRequest{MessageID: messageID, Owner: owner, Digest: json.RawMessage(`{"messageId":"` + messageID + `","createdAt":"2026-11-28T08:30:00Z","greeting":"changed","triggers":[],"businessImpact":[],"recommendedActions":[]}`)}); err != conversation.ErrDigestConflict {
+		t.Fatalf("mismatched replay did not conflict: err=%v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	secondTurnKey := testUUID(t)
+	secondTurn := reserveTestTurn(t, db, owner, defaultConversation.ID, secondTurnKey, time.Minute)
+	response := conversation.Response{Status: 200, Body: []byte(`{"replyId":"stored"}`)}
+	if changed, err := db.Finalize(ctx, secondTurnKey, secondTurn.ExecutionToken, response, conversation.StateSucceeded); err != nil || !changed {
+		t.Fatalf("second chat turn finalization failed: changed=%v err=%v", changed, err)
+	}
+	if secondTurn.ConversationID != defaultConversation.ID {
+		t.Fatalf("second chat turn changed conversation: %+v", secondTurn)
+	}
+	page, err := db.Timeline(ctx, defaultConversation.ID, owner, conversation.TimelineQuery{Direction: conversation.TimelineLatest, Sequence: 0, Limit: 3, MaxBytes: 2 << 20})
+	if err != nil || len(page.Items) != 3 || page.Items[0].Sequence != 1 || page.Items[0].Kind != "turn" || page.Items[1].Sequence != 2 || page.Items[1].Kind != "digest" || page.Items[2].Sequence != 3 || page.Items[2].Kind != "turn" {
+		t.Fatalf("mixed timeline is not ordered on one sequence: page=%+v err=%v", page, err)
+	}
+	if page.Items[0].Turn.Status != string(conversation.StateOutcomeUnknown) || len(page.Items[0].Turn.Response) != 0 {
+		t.Fatalf("timeline did not recover expired pending turn like history: %+v", page.Items[0].Turn)
+	}
+	if string(page.Items[1].Digest) != `{"businessImpact": [], "createdAt": "2026-11-28T08:30:00Z", "futureField": {"preserved": true}, "greeting": "saved snapshot", "messageId": "`+messageID+`", "recommendedActions": [], "triggers": []}` {
+		var saved map[string]any
+		if err := json.Unmarshal(page.Items[1].Digest, &saved); err != nil || saved["futureField"] == nil {
+			t.Fatalf("digest snapshot did not preserve all JSON properties: %s err=%v", page.Items[1].Digest, err)
+		}
+	}
+	if page.HasOlder || page.HasMore {
+		t.Fatalf("latest mixed page unexpectedly reports another page: %+v", page)
+	}
+	before, err := db.Timeline(ctx, defaultConversation.ID, owner, conversation.TimelineQuery{Direction: conversation.TimelineBefore, Sequence: 2, Limit: 1, MaxBytes: 2 << 20})
+	if err != nil || len(before.Items) != 1 || before.Items[0].Sequence != 1 || before.HasMore {
+		t.Fatalf("before timeline cursor did not return the strictly older event: page=%+v err=%v", before, err)
+	}
+	after, err := db.Timeline(ctx, defaultConversation.ID, owner, conversation.TimelineQuery{Direction: conversation.TimelineAfter, Sequence: 3, Limit: 1, MaxBytes: 2 << 20})
+	if err != nil || len(after.Items) != 0 {
+		t.Fatalf("empty after page returned events: page=%+v err=%v", after, err)
 	}
 }
 

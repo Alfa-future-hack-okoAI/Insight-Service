@@ -13,6 +13,7 @@ func TestLoadUsesBoundedDefaultsAndOnlyConfiguredUpstreams(t *testing.T) {
 	t.Setenv("LISTEN_ADDR", "")
 	t.Setenv("MAX_JSON_BYTES", "")
 	t.Setenv("HTTP_TIMEOUT", "")
+	t.Setenv("DIGEST_SERVICE_TOKEN", "")
 
 	cfg, err := Load()
 	if err != nil {
@@ -26,6 +27,28 @@ func TestLoadUsesBoundedDefaultsAndOnlyConfiguredUpstreams(t *testing.T) {
 	}
 	if cfg.MaxJSONBytes != 8<<20 || cfg.HTTPTimeout != 5*time.Second || cfg.MLTimeout != 180*time.Second {
 		t.Fatalf("unexpected defaults: max=%d BI timeout=%s ML timeout=%s", cfg.MaxJSONBytes, cfg.HTTPTimeout, cfg.MLTimeout)
+	}
+	if cfg.DigestServiceToken != "" {
+		t.Fatalf("empty DIGEST_SERVICE_TOKEN was not preserved as disabled: %q", cfg.DigestServiceToken)
+	}
+}
+
+func TestLoadConfiguresDigestServiceTokenAndRejectsWhitespace(t *testing.T) {
+	t.Setenv("BI_URL", "https://bi.local")
+	t.Setenv("ML_URL", "https://ml.local")
+	t.Setenv("DATABASE_URL", "postgres://insight:local-only@localhost:5432/insight?sslmode=disable")
+	t.Setenv("DIGEST_SERVICE_TOKEN", "test-secret-value")
+	cfg, err := Load()
+	if err != nil || cfg.DigestServiceToken != "test-secret-value" {
+		t.Fatalf("digest service token was not loaded: token=%q err=%v", cfg.DigestServiceToken, err)
+	}
+	t.Setenv("DIGEST_SERVICE_TOKEN", "test secret")
+	if _, err := Load(); err == nil {
+		t.Fatal("Load() accepted whitespace in DIGEST_SERVICE_TOKEN")
+	}
+	t.Setenv("DIGEST_SERVICE_TOKEN", " test-secret-value ")
+	if _, err := Load(); err == nil {
+		t.Fatal("Load() silently trimmed DIGEST_SERVICE_TOKEN")
 	}
 }
 

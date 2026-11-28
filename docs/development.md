@@ -11,8 +11,9 @@ The [`.env.example`](../.env.example) is for Compose, where PostgreSQL is reache
 | Variable | Default | Notes |
 | --- | --- | --- |
 | `LISTEN_ADDR` | `:8082` | HTTP listener address. |
+| `DIGEST_SERVICE_TOKEN` | empty | Enables private `X-Service-Key` authentication for BI digest releases; empty disables that route. |
 | `MAX_JSON_BYTES` | `8388608` (8 MiB) | Request/upstream JSON bound; accepted range is 1 byte through 20 MiB. |
-| `MAX_HISTORY_BYTES` | `25165824` (24 MiB) | History response bound; must allow a maximum JSON turn plus message/envelope overhead and cannot exceed 24 MiB. |
+| `MAX_HISTORY_BYTES` | `25165824` (24 MiB) | History and timeline response bound; must allow a maximum JSON turn plus message/envelope overhead and cannot exceed 24 MiB. |
 | `DB_MIN_CONNS` / `DB_MAX_CONNS` | `1` / `10` | PostgreSQL pool bounds. |
 | `DB_TIMEOUT` | `3s` | PostgreSQL operation timeout. |
 | `HTTP_TIMEOUT` | `5s` | BI HTTP-client timeout. |
@@ -44,7 +45,7 @@ go test ./internal/store -count=1
 go test -race ./... -count=1
 ```
 
-These tests exercise migration bootstrap/re-entry, durable idempotency replay across store reopen, unknown outcomes after expired operations, history recovery and pagination, concurrent sequence assignment, and bounded history responses. They use synthetic BI/ML-shaped values and make no calls to external services.
+These tests exercise migration bootstrap/re-entry, durable idempotency replay across store reopen, unknown outcomes after expired operations, history and timeline recovery/pagination, concurrent sequence assignment, mixed chat/digest ordering, and bounded history responses. They use synthetic BI/ML-shaped values and make no calls to external services.
 
 ## PostgreSQL migration behavior
 

@@ -23,17 +23,18 @@ const (
 
 // Config contains only the service's allowed BI and ML upstreams.
 type Config struct {
-	ListenAddress   string
-	BIURL           *url.URL
-	MLURL           *url.URL
-	DatabaseURL     string
-	MaxJSONBytes    int64
-	MaxHistoryBytes int64
-	DBMinConns      int32
-	DBMaxConns      int32
-	DBTimeout       time.Duration
-	HTTPTimeout     time.Duration
-	MLTimeout       time.Duration
+	ListenAddress      string
+	BIURL              *url.URL
+	MLURL              *url.URL
+	DatabaseURL        string
+	DigestServiceToken string
+	MaxJSONBytes       int64
+	MaxHistoryBytes    int64
+	DBMinConns         int32
+	DBMaxConns         int32
+	DBTimeout          time.Duration
+	HTTPTimeout        time.Duration
+	MLTimeout          time.Duration
 }
 
 func Load() (Config, error) {
@@ -117,19 +118,24 @@ func Load() (Config, error) {
 	if listenAddress == "" {
 		listenAddress = defaultListenAddress
 	}
+	digestServiceToken := os.Getenv("DIGEST_SERVICE_TOKEN")
+	if len(digestServiceToken) > 1024 || strings.TrimSpace(digestServiceToken) != digestServiceToken || strings.ContainsAny(digestServiceToken, "\r\n\t ") {
+		return Config{}, fmt.Errorf("DIGEST_SERVICE_TOKEN must be at most 1024 bytes and must not contain whitespace")
+	}
 
 	return Config{
-		ListenAddress:   listenAddress,
-		BIURL:           biURL,
-		MLURL:           mlURL,
-		DatabaseURL:     databaseURL,
-		MaxJSONBytes:    maxJSONBytes,
-		MaxHistoryBytes: maxHistoryBytes,
-		DBMinConns:      dbMinConns,
-		DBMaxConns:      dbMaxConns,
-		DBTimeout:       dbTimeout,
-		HTTPTimeout:     httpTimeout,
-		MLTimeout:       mlTimeout,
+		ListenAddress:      listenAddress,
+		BIURL:              biURL,
+		MLURL:              mlURL,
+		DatabaseURL:        databaseURL,
+		DigestServiceToken: digestServiceToken,
+		MaxJSONBytes:       maxJSONBytes,
+		MaxHistoryBytes:    maxHistoryBytes,
+		DBMinConns:         dbMinConns,
+		DBMaxConns:         dbMaxConns,
+		DBTimeout:          dbTimeout,
+		HTTPTimeout:        httpTimeout,
+		MLTimeout:          mlTimeout,
 	}, nil
 }
 

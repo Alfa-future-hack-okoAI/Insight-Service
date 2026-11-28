@@ -6,11 +6,11 @@ The service binds to `:8082` by default. Through API-Gateway, use the base URL `
 
 ## Authentication and ownership
 
-Every business route requires exactly one `Authorization: Bearer <token>` value. The service does not accept `X-Service-Key`. It forwards the same Bearer to BI; BI performs JWT signature and company-membership authorization. Insight does not verify JWT signatures, look up JWKS, or call Account or Keycloak. After BI authorizes the request, Insight reads the exact-case JWT `sub` claim as a UUID for the ML `userId` and conversation owner.
+Every browser business route requires exactly one `Authorization: Bearer <token>` value. The internal digest release route is the exception: it requires exactly one `X-Service-Key` matching `DIGEST_SERVICE_TOKEN` and does not accept browser Bearer authentication. API-Gateway strips `X-Service-Key`, so that route is available only through the private service network. Browser routes forward the Bearer to BI; BI performs JWT signature and company-membership authorization. Insight does not verify JWT signatures, look up JWKS, or call Account or Keycloak. After BI authorizes the request, Insight reads the exact-case JWT `sub` claim as a UUID for the ML `userId` and conversation owner.
 
 Clients can choose the requested company UUID as an authorization constraint. The role comes from the authorized BI feed. Users cannot supply a role, user ID, profile ID, or company external ID. Unknown JSON fields, duplicate JSON fields, trailing JSON values, malformed Bearer headers, and repeated authorization or idempotency headers are rejected.
 
-Conversation ownership is the tuple of verified `sub` text, canonical company UUID, and current BI role. Every conversation create, list, read, history read, chat, and idempotency replay reauthorizes the requested company through BI before accessing stored history. A chat/reanalysis request with a selected card also revalidates that BI card before replay lookup. A missing conversation and one owned by a different user, company, or role both return `404`; revoked BI access or unavailable BI fails before history is read.
+Conversation ownership is the tuple of verified `sub` text, canonical company UUID, and current BI role. Every conversation create, default selection, list, read, history read, timeline read, chat, and idempotency replay reauthorizes the requested company through BI before accessing stored history. A chat/reanalysis request with a selected card also revalidates that BI card before replay lookup. A missing conversation and one owned by a different user, company, or role both return `404`; revoked BI access or unavailable BI fails before history is read.
 
 The owner and access checks are enforced for every request. Insight stores the conversation and turn data in its required PostgreSQL database; it does not store the Bearer token or BI context snapshot. There is no automatic history expiry or conversation delete endpoint.
 
@@ -42,6 +42,18 @@ Idempotency-Key: <UUID>
 ```
 
 Creation returns `201` with metadata: `conversation_id`, `company_id`, `created_at`, and `updated_at`.
+
+### Select the default conversation
+
+```http
+PUT /v1/conversations/default
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{"company_id":"<UUID>"}
+```
+
+The response is `200` with the same conversation metadata. A unique database mapping keeps one default per company, verified user, and current BI role. On first selection, Insight reuses the most recently updated conversation for that exact owner (`updated_at DESC`, then `created_at DESC`, then `conversation_id DESC`); this attaches existing chat history without copying it. If none exists, Insight creates an empty conversation. Concurrent first requests share one mapping.
 
 `GET /v1/conversations?company_id=<UUID>&limit=50&cursor=<opaque>` returns `{ "items": [...], "next_cursor": "..." }`. Pages are ordered by `(created_at, conversation_id)`, giving a stable cursor. `limit` defaults to 50 and must be between 1 and 100.
 
@@ -77,6 +89,40 @@ Each turn includes its sequence, user message, optional BI `card_id`, `revision`
 The query is bounded by both item count and `MAX_HISTORY_BYTES`. If a single stored turn exceeds the configured page limit, the endpoint returns `413 history_item_too_large`; the client can request a deployment with a larger allowed byte bound. Expired abandoned turns are lazily marked `outcome_unknown` when history is read; ML is never called during that recovery.
 
 History is durable across service restarts. It is retained in the configured PostgreSQL database; the service does not impose a TTL or expose a delete route. Stored history is for the application UI and is not a multi-turn provider session.
+
+## Shared `/ai` timeline
+
+`GET /v1/conversations/{conversation_id}/timeline?company_id=<UUID>&limit=20` returns the latest page of turns and digest releases in ascending shared `sequence` order. The page has `{ "items": [], "nextCursor": "…", "previousCursor": null, "hasMoreNewer": false }`. The default limit is 20 and the maximum is 100. Each item has either `kind: "turn"` with the saved idempotency key, question, timestamp, status, and successful response, or `kind: "digest"` with its complete stored digest snapshot.
+
+Use only `after=<nextCursor>` to load newer events and only `before=<previousCursor>` to load older events. Cursors are scoped to the conversation and current owner. Pages are returned in ascending sequence order. An empty `after` response keeps its `nextCursor`; a `before` response keeps the cursor and `hasMoreNewer` state for newer events. Empty initial timelines include a starting `nextCursor`. The response is bounded by `MAX_HISTORY_BYTES`; a single oversized item returns `413 timeline_item_too_large`.
+
+The existing `/history` endpoint remains available and recovers expired pending chat operations as `outcome_unknown`. Timeline reads run the same recovery before rendering turns.
+
+### Internal digest release
+
+BI publishes a snapshot to the private service endpoint:
+
+```http
+PUT /internal/v1/digest-releases/{message_id}
+X-Service-Key: <DIGEST_SERVICE_TOKEN>
+Content-Type: application/json
+
+{
+  "company_id": "<UUID>",
+  "user_id": "<UUID>",
+  "role": "финансовый директор",
+  "digest": {
+    "messageId": "<same UUID as path>",
+    "createdAt": "<RFC3339 timestamp>",
+    "greeting": "...",
+    "triggers": [],
+    "businessImpact": [],
+    "recommendedActions": []
+  }
+}
+```
+
+The first request creates/reuses the owner's default conversation, allocates the next shared sequence, and saves the entire digest snapshot. Replaying the same message UUID with the same owner and payload returns the original `{ "conversation_id": "…", "sequence": 1, "messageId": "…" }` without allocating another sequence. A changed owner or payload returns `409 digest_conflict`. The route is intentionally separate from browser Bearer authorization and remains inaccessible through the public Gateway.
 
 ## Chat
 
