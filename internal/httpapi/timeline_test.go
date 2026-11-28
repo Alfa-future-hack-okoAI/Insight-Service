@@ -277,3 +277,23 @@ func getTimeline(t *testing.T, handler http.Handler, path string) *httptest.Resp
 func digestReleaseBody(messageID, greeting string) string {
 	return fmt.Sprintf(`{"company_id":%q,"user_id":%q,"role":"финансовый директор","digest":{"messageId":%q,"createdAt":"2026-11-28T08:30:00Z","greeting":%q,"triggers":[{"id":"trigger-1","text":"Тема","sources":[{"id":"source-1","label":"N1","title":"Заголовок","url":null,"isBankAnalytics":false}]}],"businessImpact":["Влияние"],"recommendedActions":["Действие"]}}`, chatCompanyID, chatUserID, messageID, greeting)
 }
+
+func TestInternalDigestReleaseAcceptsOptionalEntryAndRejectsBrokenOne(t *testing.T) {
+	withEntry := func(entry string) string {
+		body := digestReleaseBody(timelineMessageID, "Сводка дня")
+		return strings.Replace(body, `"recommendedActions":["Действие"]}`, `"recommendedActions":["Действие"],"entry":`+entry+`}`, 1)
+	}
+	good := `{"risks":{"text":"Ставка держит кредит дорогим.","cards":[{"cardId":"card-1","newsId":"n1","title":"ЦБ"}]},"opportunities":{"text":null,"cards":[],"fromEarlierWeeks":false}}`
+	store := newHandlerStore()
+	handler := NewWithStoreAndDigestToken(newChatBI(), nil, store, 1<<20, defaultMaxHistoryBytes, defaultStoreTimeout, time.Minute, serviceTestToken)
+	if accepted := putJSON(t, handler, "/internal/v1/digest-releases/"+timelineMessageID, withEntry(good), "", serviceTestToken); accepted.Code >= 300 {
+		t.Fatalf("digest with entry rejected: status=%d body=%s", accepted.Code, accepted.Body.String())
+	}
+	for _, broken := range []string{`{"risks":{"text":"r","cards":[]}}`, `{"risks":{"text":"r","cards":[{"cardId":""}]},"opportunities":{"cards":[]}}`, `[]`} {
+		store := newHandlerStore()
+		handler := NewWithStoreAndDigestToken(newChatBI(), nil, store, 1<<20, defaultMaxHistoryBytes, defaultStoreTimeout, time.Minute, serviceTestToken)
+		if rejected := putJSON(t, handler, "/internal/v1/digest-releases/"+timelineMessageID, withEntry(broken), "", serviceTestToken); rejected.Code != http.StatusBadRequest || len(store.digests) != 0 {
+			t.Fatalf("broken entry %s accepted: status=%d", broken, rejected.Code)
+		}
+	}
+}
