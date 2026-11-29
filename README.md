@@ -1,6 +1,6 @@
 # Insight-Service
 
-Insight-Service is an internal Go service for authorized BI reads, a stateless ML chat/reanalysis adapter, and a durable shared conversation/digest timeline. Timeline and history data persist in PostgreSQL across restarts but are not sent to ML as chat context.
+Insight-Service is an internal Go service for authorized BI reads, a stateless ML chat/reanalysis adapter, and a durable shared conversation/digest timeline. Timeline and history data persist in PostgreSQL across restarts. When chat omits `history`, Insight sends ML up to 10 latest completed user/assistant turn pairs from that authorized conversation, or `[]` for a new or empty conversation; an explicit `history`, including `[]`, is passed through as supplied. Digest entries are not included as chat history.
 
 The service listens on `:8082` by default. API-Gateway exposes browser routes at `http://localhost:8088/api/insight-service` and strips that prefix before forwarding. Browser routes require one Bearer token; the private digest release route uses `X-Service-Key` and is not exposed through Gateway. Insight forwards the Bearer to BI for authorization and does not call Account, Keycloak, or an LLM provider directly.
 

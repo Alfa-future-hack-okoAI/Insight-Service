@@ -862,6 +862,59 @@ func (p *Postgres) History(ctx context.Context, id string, owner conversation.Ow
 	return page, nil
 }
 
+// PriorChatHistory reads only completed user/assistant pairs before the chat
+// operation that reserved the current turn. The reservation key gives the
+// cutoff a stable sequence even if later turns are reserved concurrently.
+func (p *Postgres) PriorChatHistory(ctx context.Context, id string, owner conversation.Owner, operationKey string, limit int) ([]conversation.ChatHistoryPair, error) {
+	if limit < 1 || limit > conversation.MaxChatHistoryPairs {
+		return nil, errors.New("invalid chat history limit")
+	}
+	var beforeSequence int64
+	err := p.pool.QueryRow(ctx, `SELECT t.sequence
+		FROM chat_turns t
+		JOIN operations current_operation ON current_operation.idempotency_key=t.operation_key
+		JOIN conversations c ON c.id=t.conversation_id
+		WHERE t.operation_key=$1 AND t.conversation_id=$2
+			AND c.company_id=$3 AND c.owner_user_id=$4 AND c.owner_role=$5
+			AND current_operation.kind='chat' AND current_operation.state='pending' AND t.status='pending'`,
+		operationKey, id, owner.CompanyID, owner.UserID, owner.Role).Scan(&beforeSequence)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, errors.New("reserved chat turn not found")
+	}
+	if err != nil {
+		return nil, err
+	}
+	rows, err := p.pool.Query(ctx, `SELECT left(t.message, 4000),
+			left(convert_from(o.response_body, 'UTF8')::jsonb ->> 'content', 4000)
+		FROM chat_turns t
+		JOIN operations o ON o.idempotency_key=t.operation_key
+		JOIN conversations c ON c.id=t.conversation_id
+		WHERE t.conversation_id=$1 AND c.company_id=$2 AND c.owner_user_id=$3 AND c.owner_role=$4
+			AND t.sequence<$5 AND t.status='completed' AND o.kind='chat' AND o.state='succeeded'
+			AND jsonb_typeof(convert_from(o.response_body, 'UTF8')::jsonb -> 'content')='string'
+		ORDER BY t.sequence DESC LIMIT $6`,
+		id, owner.CompanyID, owner.UserID, owner.Role, beforeSequence, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	pairs := make([]conversation.ChatHistoryPair, 0, limit)
+	for rows.Next() {
+		var pair conversation.ChatHistoryPair
+		if err := rows.Scan(&pair.UserMessage, &pair.AssistantMessage); err != nil {
+			return nil, err
+		}
+		pairs = append(pairs, pair)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for left, right := 0, len(pairs)-1; left < right; left, right = left+1, right-1 {
+		pairs[left], pairs[right] = pairs[right], pairs[left]
+	}
+	return pairs, nil
+}
+
 // recoverExpiredTurns makes abandoned operations visible to history without
 // restarting their ML calls. The operation and transcript status transition in
 // one transaction, scoped to the already-authorized owner.

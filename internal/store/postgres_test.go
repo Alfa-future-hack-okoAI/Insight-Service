@@ -5,12 +5,14 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Alfa-future-hack-okoAI/Insight-Service/internal/conversation"
 	"github.com/jackc/pgx/v5"
@@ -249,6 +251,95 @@ func TestPostgresGlobalLedgerAndConcurrentTurnSequences(t *testing.T) {
 	chatConflict, err := db.Lookup(ctx, createKey, owner, testDigest, conversation.KindChat)
 	if err != nil || chatConflict.Disposition != conversation.Conflict {
 		t.Fatalf("conversation-create key was reusable for chat: result=%+v err=%v", chatConflict, err)
+	}
+}
+
+func TestPostgresPriorChatHistoryIsBoundedScopedAndBeforeReservation(t *testing.T) {
+	baseURL, schema, drop := isolatedSchema(t)
+	defer drop()
+	db, err := Open(context.Background(), withSearchPath(t, baseURL, schema), PoolConfig{Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal("test store open failed")
+	}
+	defer db.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	owner := testOwner()
+	conversationA, conversationB := testUUID(t), testUUID(t)
+	for _, id := range []string{conversationA, conversationB} {
+		if _, err := db.pool.Exec(ctx, `INSERT INTO conversations (id, company_id, owner_user_id, owner_role) VALUES ($1,$2,$3,$4)`, id, owner.CompanyID, owner.UserID, owner.Role); err != nil {
+			t.Fatalf("conversation fixture insert failed: %v", err)
+		}
+	}
+	reserve := func(conversationID, message string) (string, conversation.OperationResult) {
+		t.Helper()
+		key := testUUID(t)
+		result, err := db.Reserve(ctx, conversation.OperationRequest{
+			Key: key, Owner: owner, Digest: testDigest, Kind: conversation.KindChat, ConversationID: conversationID,
+			Turn: &conversation.TurnInput{Message: message}, Deadline: time.Minute,
+			PendingResponse: conversation.Response{Status: 504, Body: []byte(`{"error":{"code":"outcome_unknown"}}`)},
+		})
+		if err != nil || result.Disposition != conversation.Reserved {
+			t.Fatalf("turn reservation failed: result=%+v err=%v", result, err)
+		}
+		return key, result
+	}
+	finalize := func(key string, operation conversation.OperationResult, message string, state conversation.State) {
+		t.Helper()
+		body, err := json.Marshal(map[string]string{"content": message})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if changed, err := db.Finalize(ctx, key, operation.ExecutionToken, conversation.Response{Status: 200, Body: body}, state); err != nil || !changed {
+			t.Fatalf("turn finalization failed: changed=%v err=%v", changed, err)
+		}
+	}
+
+	for sequence := 1; sequence <= 12; sequence++ {
+		userMessage := fmt.Sprintf("A-question-%02d", sequence)
+		assistantMessage := fmt.Sprintf("A-answer-%02d", sequence)
+		if sequence == 12 {
+			userMessage += strings.Repeat("я", 4001)
+			assistantMessage += strings.Repeat("😀", 4001)
+		}
+		key, operation := reserve(conversationA, userMessage)
+		finalize(key, operation, assistantMessage, conversation.StateSucceeded)
+	}
+	_, _ = reserve(conversationA, "A-pending")
+	unknownKey, unknown := reserve(conversationA, "A-unknown")
+	finalize(unknownKey, unknown, "must not enter context", conversation.StateOutcomeUnknown)
+	currentKey, _ := reserve(conversationA, "A-current")
+	laterKey, later := reserve(conversationA, "A-later")
+	finalize(laterKey, later, "must not enter earlier context", conversation.StateSucceeded)
+
+	bKey, bTurn := reserve(conversationB, "B-question")
+	finalize(bKey, bTurn, "B-answer", conversation.StateSucceeded)
+	bCurrentKey, _ := reserve(conversationB, "B-current")
+
+	pairs, err := db.PriorChatHistory(ctx, conversationA, owner, currentKey, conversation.MaxChatHistoryPairs)
+	if err != nil {
+		t.Fatalf("reading prior conversation A history failed: %v", err)
+	}
+	if len(pairs) != conversation.MaxChatHistoryPairs {
+		t.Fatalf("conversation A returned %d pairs, want %d", len(pairs), conversation.MaxChatHistoryPairs)
+	}
+	if pairs[0].UserMessage != "A-question-03" || pairs[0].AssistantMessage != "A-answer-03" || !strings.HasPrefix(pairs[len(pairs)-1].UserMessage, "A-question-12") {
+		t.Fatalf("history was not the latest prior pairs in chronological order: first=%+v last=%+v", pairs[0], pairs[len(pairs)-1])
+	}
+	if strings.Contains(pairs[len(pairs)-1].AssistantMessage, "must not") {
+		t.Fatal("a later turn entered the history before the reserved operation")
+	}
+	if utf8.RuneCountInString(pairs[len(pairs)-1].UserMessage) != 4000 || utf8.RuneCountInString(pairs[len(pairs)-1].AssistantMessage) != 4000 {
+		t.Fatalf("stored messages were not truncated to 4000 Unicode characters: user=%d assistant=%d", utf8.RuneCountInString(pairs[len(pairs)-1].UserMessage), utf8.RuneCountInString(pairs[len(pairs)-1].AssistantMessage))
+	}
+	bPairs, err := db.PriorChatHistory(ctx, conversationB, owner, bCurrentKey, conversation.MaxChatHistoryPairs)
+	if err != nil || len(bPairs) != 1 || bPairs[0].UserMessage != "B-question" || bPairs[0].AssistantMessage != "B-answer" {
+		t.Fatalf("history crossed conversation boundaries: pairs=%+v err=%v", bPairs, err)
+	}
+	wrongOwner := owner
+	wrongOwner.Role = "other role"
+	if unauthorized, err := db.PriorChatHistory(ctx, conversationA, wrongOwner, currentKey, conversation.MaxChatHistoryPairs); err == nil || len(unauthorized) != 0 {
+		t.Fatalf("history query accepted the wrong owner tuple: pairs=%+v err=%v", unauthorized, err)
 	}
 }
 

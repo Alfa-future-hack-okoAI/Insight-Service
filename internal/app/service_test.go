@@ -233,6 +233,128 @@ func TestChatWithBIIdUsesOpaqueCardIDAndChecksNativeVersion(t *testing.T) {
 	}
 }
 
+func TestChatUsesNewerMLCardForAuthorizedOlderBIRevision(t *testing.T) {
+	service, biReader, mlReader, auth := newFixtures(t)
+	newsID := "00000000000040008000000000000003"
+	canonicalNewsID, _ := parseNewsID(newsID)
+	biReader.card.Data.MLCard = nativeCardJSONWithEvent(7, testCompanyID, testVersion+"|u1", canonicalNewsID)
+	setBIEventReference(t, biReader, newsID)
+	mlReader.companyContext = contextWithOverrides(2)
+	mlReader.cardJSON = nativeCardJSONWithEvent(8, testCompanyID, testVersion+"|u2", newsID)
+
+	revision := int64(3)
+	if fail := service.AuthorizeCard(context.Background(), auth, testCardID, &revision, "request-2"); fail != nil {
+		t.Fatalf("AuthorizeCard() failure: %+v", fail)
+	}
+	cardID := testCardID
+	result := service.Chat(context.Background(), auth, ChatRequest{
+		CompanyID: testCompanyID,
+		Message:   "Вопрос по старой ревизии",
+		CardID:    &cardID,
+		Revision:  &revision,
+	}, "request-3")
+	if result.Failure != nil {
+		t.Fatalf("Chat() failure: %+v", result.Failure)
+	}
+	if mlReader.chatCalls != 1 || mlReader.chatInput.ContextCardID == nil || *mlReader.chatInput.ContextCardID != testCardID {
+		t.Fatalf("newer native card was not sent as the selected card: calls=%d input=%+v", mlReader.chatCalls, mlReader.chatInput)
+	}
+	if biReader.lastRevision == nil || *biReader.lastRevision != revision {
+		t.Fatalf("requested BI revision changed: %v", biReader.lastRevision)
+	}
+
+	encoded, err := json.Marshal(result.Value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &payload); err != nil {
+		t.Fatal(err)
+	}
+	var prov struct {
+		BIRevision          int    `json:"bi_revision"`
+		MLContextVersion    string `json:"ml_context_version"`
+		MLCardVersion       int64  `json:"ml_card_version"`
+		CardVersionAdvanced bool   `json:"card_version_advanced"`
+	}
+	if err := json.Unmarshal(payload["provenance"], &prov); err != nil {
+		t.Fatal(err)
+	}
+	if prov.BIRevision != 3 || prov.MLContextVersion != testVersion+"|u2" || prov.MLCardVersion != 8 || !prov.CardVersionAdvanced {
+		t.Fatalf("unexpected advanced-card provenance: %+v (%s)", prov, encoded)
+	}
+}
+
+func TestChatRejectsUnsafeNewerMLCardFallback(t *testing.T) {
+	otherNewsID := "00000000000040008000000000000004"
+	canonicalNewsID, _ := parseNewsID("00000000000040008000000000000003")
+	tests := []struct {
+		name            string
+		newsID          string
+		originalEventID string
+		currentEventID  string
+		sourceContext   string
+		currentContext  string
+		archive         bool
+		companyContext  json.RawMessage
+	}{
+		{name: "unverifiable BI news ID", newsID: "not-a-uuid", originalEventID: canonicalNewsID, currentEventID: canonicalNewsID, currentContext: testVersion},
+		{name: "current event differs", newsID: canonicalNewsID, originalEventID: canonicalNewsID, currentEventID: otherNewsID, currentContext: testVersion},
+		{name: "trusted BI ML event differs", newsID: canonicalNewsID, originalEventID: otherNewsID, currentEventID: canonicalNewsID, currentContext: testVersion},
+		{name: "foreign card context", newsID: canonicalNewsID, originalEventID: canonicalNewsID, currentEventID: canonicalNewsID, currentContext: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+		{name: "BI reference context is ahead of ML", newsID: canonicalNewsID, originalEventID: canonicalNewsID, currentEventID: canonicalNewsID, sourceContext: testVersion + "|u3", currentContext: testVersion + "|u2", companyContext: contextWithOverrides(2)},
+		{name: "foreign ML base context", newsID: canonicalNewsID, originalEventID: canonicalNewsID, currentEventID: canonicalNewsID, currentContext: testVersion, companyContext: json.RawMessage(`{"origin":"account","context_version":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","raw":{"external_id":"U_100"},"overrides":[]}`)},
+		{name: "archive context changed", newsID: canonicalNewsID, originalEventID: canonicalNewsID, currentEventID: canonicalNewsID, currentContext: "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", archive: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			service, biReader, mlReader, auth := newFixtures(t)
+			sourceContext, sourceCompany := test.sourceContext, testCompanyID
+			if sourceContext == "" {
+				sourceContext = testVersion
+			}
+			if test.archive {
+				auth.feed.Data.DisplayCompany = json.RawMessage(`{"id":"U_100"}`)
+				sourceCompany = "U_100"
+				sourceContext = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+			}
+			biReader.card.Data.MLCard = nativeCardJSONWithEvent(7, sourceCompany, sourceContext, test.originalEventID)
+			setBIEventReference(t, biReader, test.newsID)
+			mlReader.cardJSON = nativeCardJSONWithEvent(8, sourceCompany, test.currentContext, test.currentEventID)
+			if test.companyContext != nil {
+				mlReader.companyContext = test.companyContext
+			}
+
+			revision := int64(3)
+			if fail := service.AuthorizeCard(context.Background(), auth, testCardID, &revision, "request-2"); fail != nil {
+				t.Fatalf("AuthorizeCard() failure: %+v", fail)
+			}
+			cardID := testCardID
+			result := service.Chat(context.Background(), auth, ChatRequest{CompanyID: testCompanyID, Message: "question", CardID: &cardID, Revision: &revision}, "request-3")
+			if result.Failure == nil || result.Failure.Status != http.StatusConflict || mlReader.chatCalls != 0 {
+				t.Fatalf("unsafe newer-card fallback was accepted: failure=%+v ML=%+v", result.Failure, mlReader)
+			}
+		})
+	}
+}
+
+func TestReanalyzeRejectsNewerMLCardForOlderBIRevision(t *testing.T) {
+	service, biReader, mlReader, auth := newFixtures(t)
+	newsID := "00000000-0000-4000-8000-000000000003"
+	biReader.card.Data.MLCard = nativeCardJSONWithEvent(7, testCompanyID, testVersion, newsID)
+	setBIEventReference(t, biReader, newsID)
+	mlReader.cardJSON = nativeCardJSONWithEvent(8, testCompanyID, testVersion, newsID)
+
+	revision := int64(3)
+	if fail := service.AuthorizeCard(context.Background(), auth, testCardID, &revision, "request-2"); fail != nil {
+		t.Fatalf("AuthorizeCard() failure: %+v", fail)
+	}
+	result := service.Reanalyze(context.Background(), auth, testCardID, ReanalyzeRequest{CompanyID: testCompanyID, Revision: revision}, "request-3")
+	if result.Failure == nil || result.Failure.Status != http.StatusConflict || mlReader.rebuildCalls != 0 {
+		t.Fatalf("reanalyze accepted a newer ML card: failure=%+v ML=%+v", result.Failure, mlReader)
+	}
+}
+
 func TestCardContextUsesBIBaseAndMLOverrideEffectiveVersion(t *testing.T) {
 	biReader, mlReader := validBI(), validML()
 	biReader.card.Data.MLCard = nativeCardJSON(testVersion + "|u4")
@@ -602,6 +724,21 @@ func testToken(payload string) string {
 
 func cardJSON(version int64) json.RawMessage {
 	return cardJSONWithContext(version, testVersion)
+}
+
+func nativeCardJSONWithEvent(version int64, companyID, contextVersion, eventID string) json.RawMessage {
+	return json.RawMessage(fmt.Sprintf(`{"card_id":%q,"company_id":%q,"version":%d,"context_version":%q,"event_id":%q}`, testCardID, companyID, version, contextVersion, eventID))
+}
+
+func setBIEventReference(t *testing.T, reader *fakeBI, newsID string) {
+	t.Helper()
+	card := reader.card.Data
+	card.NewsID = newsID
+	raw, err := json.Marshal(card)
+	if err != nil {
+		t.Fatalf("marshal BI card fixture: %v", err)
+	}
+	reader.card = bi.CardResult{Data: card, Raw: raw}
 }
 
 func cardJSONWithContext(version int64, contextVersion string) json.RawMessage {
