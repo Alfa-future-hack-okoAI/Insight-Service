@@ -15,6 +15,9 @@ import (
 // PostgreSQL implementation and has no in-memory fallback.
 type handlerStore struct {
 	mu                sync.Mutex
+	defaultCalls      int
+	timelineCalls     int
+	historyCalls      int
 	conversations     map[string]conversation.Metadata
 	owners            map[string]conversation.Owner
 	turns             map[string][]conversation.Turn
@@ -58,6 +61,7 @@ func (s *handlerStore) Ping(context.Context) error { return nil }
 func (s *handlerStore) GetOrCreateDefault(_ context.Context, owner conversation.Owner) (conversation.Metadata, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.defaultCalls++
 	return s.getOrCreateDefaultLocked(owner)
 }
 
@@ -116,6 +120,7 @@ func (s *handlerStore) ReleaseDigest(_ context.Context, request conversation.Dig
 func (s *handlerStore) Timeline(_ context.Context, id string, owner conversation.Owner, query conversation.TimelineQuery) (conversation.TimelinePage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.timelineCalls++
 	if _, found := s.conversations[id]; !found || s.owners[id] != owner {
 		return conversation.TimelinePage{}, nil
 	}
@@ -331,6 +336,7 @@ func (s *handlerStore) Get(_ context.Context, id string, owner conversation.Owne
 func (s *handlerStore) History(_ context.Context, id string, owner conversation.Owner, after int64, limit int, _ int64) (conversation.HistoryPage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.historyCalls++
 	item, found := s.conversations[id]
 	if !found || s.owners[id] != owner {
 		return conversation.HistoryPage{}, nil

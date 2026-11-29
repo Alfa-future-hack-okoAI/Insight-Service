@@ -28,6 +28,7 @@ type Config struct {
 	MLURL              *url.URL
 	DatabaseURL        string
 	DigestServiceToken string
+	BIChatAccessToken  string
 	MaxJSONBytes       int64
 	MaxHistoryBytes    int64
 	DBMinConns         int32
@@ -122,6 +123,13 @@ func Load() (Config, error) {
 	if len(digestServiceToken) > 1024 || strings.TrimSpace(digestServiceToken) != digestServiceToken || strings.ContainsAny(digestServiceToken, "\r\n\t ") {
 		return Config{}, fmt.Errorf("DIGEST_SERVICE_TOKEN must be at most 1024 bytes and must not contain whitespace")
 	}
+	biChatAccessToken := os.Getenv("BI_CHAT_ACCESS_TOKEN")
+	if biChatAccessToken != "" && !validScopedToken(biChatAccessToken) {
+		return Config{}, fmt.Errorf("BI_CHAT_ACCESS_TOKEN must be 24 to 1024 printable ASCII bytes without whitespace")
+	}
+	if biChatAccessToken != "" && biChatAccessToken == digestServiceToken {
+		return Config{}, fmt.Errorf("BI_CHAT_ACCESS_TOKEN must not reuse DIGEST_SERVICE_TOKEN")
+	}
 
 	return Config{
 		ListenAddress:      listenAddress,
@@ -129,6 +137,7 @@ func Load() (Config, error) {
 		MLURL:              mlURL,
 		DatabaseURL:        databaseURL,
 		DigestServiceToken: digestServiceToken,
+		BIChatAccessToken:  biChatAccessToken,
 		MaxJSONBytes:       maxJSONBytes,
 		MaxHistoryBytes:    maxHistoryBytes,
 		DBMinConns:         dbMinConns,
@@ -137,6 +146,18 @@ func Load() (Config, error) {
 		HTTPTimeout:        httpTimeout,
 		MLTimeout:          mlTimeout,
 	}, nil
+}
+
+func validScopedToken(token string) bool {
+	if len(token) < 24 || len(token) > 1024 {
+		return false
+	}
+	for _, char := range []byte(token) {
+		if char < 0x21 || char > 0x7e {
+			return false
+		}
+	}
+	return true
 }
 
 func parseDatabaseURL(raw string) (string, error) {

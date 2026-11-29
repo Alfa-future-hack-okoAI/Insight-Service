@@ -26,12 +26,19 @@ const (
 )
 
 type Service struct {
-	bi bi.Reader
-	ml ml.Reader
+	bi              bi.Reader
+	chatAccess      bi.ChatAccessReader
+	chatAccessToken string
+	ml              ml.Reader
 }
 
 func New(biReader bi.Reader, mlReader ml.Reader) *Service {
-	return &Service{bi: biReader, ml: mlReader}
+	return NewWithChatAccess(biReader, mlReader, "")
+}
+
+func NewWithChatAccess(biReader bi.Reader, mlReader ml.Reader, chatAccessToken string) *Service {
+	chatAccess, _ := biReader.(bi.ChatAccessReader)
+	return &Service{bi: biReader, chatAccess: chatAccess, chatAccessToken: chatAccessToken, ml: mlReader}
 }
 
 type Authorization struct {
@@ -135,6 +142,36 @@ func (s *Service) Authorize(ctx context.Context, token, companyID, requestID str
 		return nil, failure(http.StatusBadGateway, "bi_role_contract_error", "The business data service returned an unsupported role.")
 	}
 	return &Authorization{CompanyID: canonicalCompany, UserID: userID, Role: feed.Data.Role, token: token, feed: feed}, nil
+}
+
+// AuthorizeConversation uses BI's scoped chat-access endpoint when configured.
+// An empty scoped key preserves the feed-based path for compatible rollouts.
+func (s *Service) AuthorizeConversation(ctx context.Context, token, companyID, requestID string) (*Authorization, *Failure) {
+	if s.chatAccessToken == "" {
+		return s.Authorize(ctx, token, companyID, requestID)
+	}
+	canonicalCompany, ok := parseUUID(companyID)
+	if !ok {
+		return nil, failure(http.StatusBadRequest, "invalid_company_id", "company_id must be a UUID.")
+	}
+	subject, ok := jwtSubject(token)
+	if !ok {
+		return nil, failure(http.StatusUnauthorized, "invalid_identity_token", "The authorized Bearer token has no valid UUID subject.")
+	}
+	if s.chatAccess == nil {
+		return nil, failure(http.StatusBadGateway, "upstream_failure", "The business data service is unavailable.")
+	}
+	access, err := s.chatAccess.ChatAccess(ctx, token, s.chatAccessToken, canonicalCompany, requestID)
+	if err != nil {
+		return nil, biFailure(err)
+	}
+	responseCompany, companyOK := parseUUID(access.CompanyID)
+	responseUser, userOK := parseUUID(access.UserID)
+	subjectID, subjectOK := parseUUID(subject)
+	if !companyOK || responseCompany != canonicalCompany || !userOK || !subjectOK || responseUser != subjectID || !validTrustedRole(access.Role) {
+		return nil, failure(http.StatusBadGateway, "bi_authz_contract_error", "The business data service returned an identity that does not match the authorization request.")
+	}
+	return &Authorization{CompanyID: canonicalCompany, UserID: subject, Role: access.Role, token: token}, nil
 }
 
 // AuthorizeCard revalidates the selected BI resource before idempotency lookup.

@@ -65,6 +65,10 @@ func NewWithStore(reader bi.Reader, model ml.Reader, persistence conversation.Co
 }
 
 func NewWithStoreAndDigestToken(reader bi.Reader, model ml.Reader, persistence conversation.ConversationStore, maxJSONBytes, maxHistoryBytes int64, dbTimeout, operationDeadline time.Duration, digestServiceToken string) *Handler {
+	return NewWithStoreAndTokens(reader, model, persistence, maxJSONBytes, maxHistoryBytes, dbTimeout, operationDeadline, digestServiceToken, "")
+}
+
+func NewWithStoreAndTokens(reader bi.Reader, model ml.Reader, persistence conversation.ConversationStore, maxJSONBytes, maxHistoryBytes int64, dbTimeout, operationDeadline time.Duration, digestServiceToken, chatAccessToken string) *Handler {
 	if maxJSONBytes < 1 {
 		maxJSONBytes = defaultMaxRequestJSONBytes
 	}
@@ -78,7 +82,7 @@ func NewWithStoreAndDigestToken(reader bi.Reader, model ml.Reader, persistence c
 		operationDeadline = 3 * time.Minute
 	}
 	h := &Handler{
-		bi: reader, ml: model, application: app.New(reader, model), store: persistence,
+		bi: reader, ml: model, application: app.NewWithChatAccess(reader, model, chatAccessToken), store: persistence,
 		maxJSONBytes: maxJSONBytes, maxHistoryBytes: maxHistoryBytes, dbTimeout: dbTimeout,
 		operationDeadline: operationDeadline, operationWait: defaultOperationWait, digestServiceToken: digestServiceToken,
 		mux: http.NewServeMux(),
@@ -501,7 +505,7 @@ func (h *Handler) conversationHistory(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	auth, fail := h.application.Authorize(r.Context(), tokenFrom(r.Context()), companyID, requestIDFrom(r.Context()))
+	auth, fail := h.application.AuthorizeConversation(r.Context(), tokenFrom(r.Context()), companyID, requestIDFrom(r.Context()))
 	if fail != nil {
 		h.writeAppFailure(w, fail, requestIDFrom(r.Context()))
 		return

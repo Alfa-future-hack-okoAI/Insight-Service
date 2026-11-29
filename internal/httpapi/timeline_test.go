@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Alfa-future-hack-okoAI/Insight-Service/internal/bi"
 	"github.com/Alfa-future-hack-okoAI/Insight-Service/internal/conversation"
 )
 
@@ -68,6 +69,111 @@ func TestDefaultConversationCreatesOneConversationWhenNoneExists(t *testing.T) {
 	_ = json.Unmarshal(second.Body.Bytes(), &secondMetadata)
 	if firstMetadata.ID == "" || firstMetadata.ID != secondMetadata.ID || len(store.conversations) != 1 {
 		t.Fatalf("default is not idempotent: first=%+v second=%+v count=%d", firstMetadata, secondMetadata, len(store.conversations))
+	}
+}
+
+func TestConversationOwnerRoutesUseChatAccessWithoutFetchingFeed(t *testing.T) {
+	for _, route := range []string{"default", "history", "timeline"} {
+		t.Run(route, func(t *testing.T) {
+			biReader := newChatBI()
+			store := newHandlerStore()
+			store.addConversation(timelineConversationID, conversation.Owner{UserID: chatUserID, CompanyID: chatCompanyID, Role: "финансовый директор"})
+			handler := NewWithStoreAndTokens(biReader, nil, store, 1<<20, defaultMaxHistoryBytes, defaultStoreTimeout, time.Minute, "", testBIChatKey)
+			response := requestConversationOwnerRoute(t, handler, route)
+			if response.Code != http.StatusOK {
+				t.Fatalf("conversation route failed: status=%d body=%s", response.Code, response.Body.String())
+			}
+			if biReader.feedCalls != 0 || biReader.chatAccessCalls != 1 || biReader.lastChatAccessKey != testBIChatKey || biReader.lastToken != requestToken() {
+				t.Fatalf("route did not use scoped BI chat access: feed=%d access=%d token=%q", biReader.feedCalls, biReader.chatAccessCalls, biReader.lastToken)
+			}
+			store.mu.Lock()
+			defaultCalls, historyCalls, timelineCalls := store.defaultCalls, store.historyCalls, store.timelineCalls
+			store.mu.Unlock()
+			switch route {
+			case "default":
+				if defaultCalls != 1 || historyCalls != 0 || timelineCalls != 0 {
+					t.Fatalf("unexpected store calls: default=%d history=%d timeline=%d", defaultCalls, historyCalls, timelineCalls)
+				}
+			case "history":
+				if defaultCalls != 0 || historyCalls != 1 || timelineCalls != 0 {
+					t.Fatalf("unexpected store calls: default=%d history=%d timeline=%d", defaultCalls, historyCalls, timelineCalls)
+				}
+			case "timeline":
+				if defaultCalls != 0 || historyCalls != 0 || timelineCalls != 1 {
+					t.Fatalf("unexpected store calls: default=%d history=%d timeline=%d", defaultCalls, historyCalls, timelineCalls)
+				}
+			}
+		})
+	}
+}
+
+func TestConversationOwnerRoutesRejectDeniedOrForgedScopeBeforeStorage(t *testing.T) {
+	for _, route := range []string{"default", "history", "timeline"} {
+		for _, failure := range []struct {
+			name       string
+			statusCode int
+			mutateBI   func(*chatBI)
+		}{
+			{
+				name:       "denied membership",
+				statusCode: http.StatusForbidden,
+				mutateBI: func(reader *chatBI) {
+					reader.chatAccessErr = &bi.UpstreamError{Kind: bi.ErrorHTTP, StatusCode: http.StatusForbidden}
+				},
+			},
+			{
+				name:       "forged user",
+				statusCode: http.StatusBadGateway,
+				mutateBI: func(reader *chatBI) {
+					reader.chatAccess.UserID = "00000000-0000-4000-8000-000000000099"
+				},
+			},
+		} {
+			t.Run(route+"/"+failure.name, func(t *testing.T) {
+				biReader := newChatBI()
+				failure.mutateBI(biReader)
+				store := newHandlerStore()
+				handler := NewWithStoreAndTokens(biReader, nil, store, 1<<20, defaultMaxHistoryBytes, defaultStoreTimeout, time.Minute, "", testBIChatKey)
+				response := requestConversationOwnerRoute(t, handler, route)
+				if response.Code != failure.statusCode {
+					t.Fatalf("scope failure status=%d want=%d body=%s", response.Code, failure.statusCode, response.Body.String())
+				}
+				store.mu.Lock()
+				storeCalls := store.defaultCalls + store.historyCalls + store.timelineCalls
+				store.mu.Unlock()
+				if storeCalls != 0 || biReader.feedCalls != 0 || biReader.chatAccessCalls != 1 {
+					t.Fatalf("denied scope reached storage or feed: store=%d feed=%d access=%d", storeCalls, biReader.feedCalls, biReader.chatAccessCalls)
+				}
+			})
+		}
+	}
+}
+
+func TestConversationOwnerRoutesKeepFeedAuthorizationWhenScopedKeyIsEmpty(t *testing.T) {
+	biReader := newChatBI()
+	store := newHandlerStore()
+	store.addConversation(timelineConversationID, conversation.Owner{UserID: chatUserID, CompanyID: chatCompanyID, Role: "финансовый директор"})
+	handler := NewWithStore(biReader, nil, store, 1<<20, defaultMaxHistoryBytes, defaultStoreTimeout, time.Minute)
+	response := requestConversationOwnerRoute(t, handler, "default")
+	if response.Code != http.StatusOK || biReader.feedCalls != 1 || biReader.chatAccessCalls != 0 {
+		t.Fatalf("legacy feed authorization changed: status=%d feed=%d access=%d body=%s", response.Code, biReader.feedCalls, biReader.chatAccessCalls, response.Body.String())
+	}
+}
+
+func requestConversationOwnerRoute(t *testing.T, handler http.Handler, route string) *httptest.ResponseRecorder {
+	t.Helper()
+	switch route {
+	case "default":
+		return putJSON(t, handler, "/v1/conversations/default", `{"company_id":"`+chatCompanyID+`"}`, "Bearer "+requestToken(), "")
+	case "history", "timeline":
+		request := httptest.NewRequest(http.MethodGet, "/v1/conversations/"+timelineConversationID+"/"+route+"?company_id="+chatCompanyID, nil)
+		request.Header.Set("Authorization", "Bearer "+requestToken())
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		return response
+	default:
+		t.Fatalf("unknown conversation route %q", route)
+		return nil
 	}
 }
 

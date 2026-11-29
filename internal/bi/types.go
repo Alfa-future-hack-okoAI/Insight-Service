@@ -69,6 +69,14 @@ type CardResult struct {
 	Raw  json.RawMessage
 }
 
+// ChatAccessResult is the small trusted identity returned by BI's scoped
+// internal authorization endpoint.
+type ChatAccessResult struct {
+	CompanyID string `json:"company_id"`
+	UserID    string `json:"user_id"`
+	Role      string `json:"role"`
+}
+
 // ImpactCard models the stable BI card contract. The source JSON remains
 // available on Raw, and ml_card stays opaque so every original ML field lasts.
 type ImpactCard struct {

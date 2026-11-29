@@ -19,22 +19,27 @@ const (
 	testUserID    = "00000000-0000-4000-8000-000000000002"
 	testVersion   = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	testCardID    = "opaque:card-1"
+	testScopedKey = "scoped-bi-chat-access-test-key"
 )
 
 type fakeBI struct {
-	feed         bi.FeedResult
-	card         bi.CardResult
-	snapshot     json.RawMessage
-	feedErr      error
-	cardErr      error
-	contextErr   error
-	feedCalls    int
-	cardCalls    int
-	contextCalls int
-	lastToken    string
-	lastParams   bi.FeedParams
-	lastCardID   string
-	lastRevision *int64
+	feed            bi.FeedResult
+	card            bi.CardResult
+	chatAccess      bi.ChatAccessResult
+	snapshot        json.RawMessage
+	feedErr         error
+	cardErr         error
+	contextErr      error
+	chatAccessErr   error
+	feedCalls       int
+	cardCalls       int
+	contextCalls    int
+	chatAccessCalls int
+	lastServiceKey  string
+	lastToken       string
+	lastParams      bi.FeedParams
+	lastCardID      string
+	lastRevision    *int64
 }
 
 func (f *fakeBI) Feed(_ context.Context, token string, params bi.FeedParams, _ string) (bi.FeedResult, error) {
@@ -59,6 +64,12 @@ func (f *fakeBI) CompanyContext(_ context.Context, token, companyID, version, _ 
 }
 
 func (f *fakeBI) Ready(context.Context, string) error { return nil }
+
+func (f *fakeBI) ChatAccess(_ context.Context, token, serviceKey, companyID, requestID string) (bi.ChatAccessResult, error) {
+	f.chatAccessCalls++
+	f.lastToken, f.lastServiceKey, f.lastParams.CompanyID = token, serviceKey, companyID
+	return f.chatAccess, f.chatAccessErr
+}
 
 type refreshingBI struct {
 	*fakeBI
@@ -139,9 +150,64 @@ func validBI() *fakeBI {
 	_ = json.Unmarshal(feed, &feedData)
 	_ = json.Unmarshal(card, &cardData)
 	return &fakeBI{
-		feed:     bi.FeedResult{Data: feedData, Raw: feed},
-		card:     bi.CardResult{Data: cardData, Raw: card},
-		snapshot: json.RawMessage(`{"company":{"id":"` + testCompanyID + `","external_id":"U_100"}}`),
+		feed:       bi.FeedResult{Data: feedData, Raw: feed},
+		card:       bi.CardResult{Data: cardData, Raw: card},
+		chatAccess: bi.ChatAccessResult{CompanyID: testCompanyID, UserID: testUserID, Role: "генеральный директор"},
+		snapshot:   json.RawMessage(`{"company":{"id":"` + testCompanyID + `","external_id":"U_100"}}`),
+	}
+}
+
+func TestConversationAuthorizationUsesScopedChatAccessAndPreservesJWTSubjectCase(t *testing.T) {
+	biReader, mlReader := validBI(), validML()
+	responseCompany := "00000000-0000-4000-8000-000000000001"
+	biReader.chatAccess = bi.ChatAccessResult{CompanyID: responseCompany, UserID: "ab000000-0000-4000-8000-000000000002", Role: "генеральный директор"}
+	service := NewWithChatAccess(biReader, mlReader, testScopedKey)
+	token := testToken(`{"sub":"AB000000-0000-4000-8000-000000000002"}`)
+	auth, fail := service.AuthorizeConversation(context.Background(), token, testCompanyID, "request-1")
+	if fail != nil {
+		t.Fatalf("AuthorizeConversation() failure: %+v", fail)
+	}
+	if auth.CompanyID != testCompanyID || auth.UserID != "AB000000-0000-4000-8000-000000000002" || auth.Role != "генеральный директор" {
+		t.Fatalf("unexpected owner tuple: %+v", auth)
+	}
+	if biReader.feedCalls != 0 || biReader.chatAccessCalls != 1 || biReader.lastServiceKey != testScopedKey || biReader.lastParams.CompanyID != testCompanyID || biReader.lastToken != token {
+		t.Fatalf("unexpected BI authorization calls: %+v", biReader)
+	}
+}
+
+func TestConversationAuthorizationFailsClosedOnMismatchedBIIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		access bi.ChatAccessResult
+	}{
+		{name: "company", access: bi.ChatAccessResult{CompanyID: "00000000-0000-4000-8000-000000000003", UserID: testUserID, Role: "генеральный директор"}},
+		{name: "user", access: bi.ChatAccessResult{CompanyID: testCompanyID, UserID: "00000000-0000-4000-8000-000000000003", Role: "генеральный директор"}},
+		{name: "role", access: bi.ChatAccessResult{CompanyID: testCompanyID, UserID: testUserID, Role: "unsupported"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			biReader := validBI()
+			biReader.chatAccess = tc.access
+			service := NewWithChatAccess(biReader, validML(), testScopedKey)
+			_, fail := service.AuthorizeConversation(context.Background(), testToken(`{"sub":"`+testUserID+`"}`), testCompanyID, "request-1")
+			if fail == nil || fail.Status != http.StatusBadGateway || fail.Code != "bi_authz_contract_error" {
+				t.Fatalf("AuthorizeConversation() failure = %+v", fail)
+			}
+			if biReader.feedCalls != 0 || biReader.chatAccessCalls != 1 {
+				t.Fatalf("mismatched identity did not fail closed: feed=%d chat-access=%d", biReader.feedCalls, biReader.chatAccessCalls)
+			}
+		})
+	}
+}
+
+func TestConversationAuthorizationFallsBackToFeedWhenScopedKeyIsEmpty(t *testing.T) {
+	biReader := validBI()
+	service := NewWithChatAccess(biReader, validML(), "")
+	_, fail := service.AuthorizeConversation(context.Background(), testToken(`{"sub":"`+testUserID+`"}`), testCompanyID, "request-1")
+	if fail != nil {
+		t.Fatalf("AuthorizeConversation() failure: %+v", fail)
+	}
+	if biReader.feedCalls != 1 || biReader.chatAccessCalls != 0 {
+		t.Fatalf("empty scoped key did not retain feed authorization: feed=%d chat-access=%d", biReader.feedCalls, biReader.chatAccessCalls)
 	}
 }
 

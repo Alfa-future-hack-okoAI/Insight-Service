@@ -26,20 +26,25 @@ const (
 	chatContext   = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	chatCardID    = "opaque:1"
 	chatKey       = "10000000-0000-4000-8000-000000000001"
+	testBIChatKey = "scoped-bi-chat-access-test-key"
 )
 
 type chatBI struct {
-	feed           bi.FeedResult
-	card           bi.CardResult
-	snapshot       json.RawMessage
-	feedErr        error
-	feedCalls      int
-	cardCalls      int
-	contextCalls   int
-	lastFeedParams bi.FeedParams
-	lastCardID     string
-	lastRevision   *int64
-	lastToken      string
+	feed              bi.FeedResult
+	card              bi.CardResult
+	chatAccess        bi.ChatAccessResult
+	snapshot          json.RawMessage
+	feedErr           error
+	chatAccessErr     error
+	feedCalls         int
+	chatAccessCalls   int
+	cardCalls         int
+	contextCalls      int
+	lastFeedParams    bi.FeedParams
+	lastCardID        string
+	lastRevision      *int64
+	lastToken         string
+	lastChatAccessKey string
 }
 
 func newChatBI() *chatBI {
@@ -50,9 +55,10 @@ func newChatBI() *chatBI {
 	_ = json.Unmarshal(feedRaw, &feedData)
 	_ = json.Unmarshal(cardRaw, &cardData)
 	return &chatBI{
-		feed:     bi.FeedResult{Data: feedData, Raw: feedRaw},
-		card:     bi.CardResult{Data: cardData, Raw: cardRaw},
-		snapshot: json.RawMessage(`{"company":{"id":"` + chatCompanyID + `","external_id":"U_100"}}`),
+		feed:       bi.FeedResult{Data: feedData, Raw: feedRaw},
+		card:       bi.CardResult{Data: cardData, Raw: cardRaw},
+		chatAccess: bi.ChatAccessResult{CompanyID: chatCompanyID, UserID: chatUserID, Role: "финансовый директор"},
+		snapshot:   json.RawMessage(`{"company":{"id":"` + chatCompanyID + `","external_id":"U_100"}}`),
 	}
 }
 
@@ -78,6 +84,15 @@ func (f *chatBI) CompanyContext(_ context.Context, token, companyID, _ string, _
 }
 
 func (f *chatBI) Ready(context.Context, string) error { return nil }
+
+func (f *chatBI) ChatAccess(_ context.Context, token, serviceKey, _ string, _ string) (bi.ChatAccessResult, error) {
+	f.chatAccessCalls++
+	f.lastToken, f.lastChatAccessKey = token, serviceKey
+	if f.chatAccessErr != nil {
+		return bi.ChatAccessResult{}, f.chatAccessErr
+	}
+	return f.chatAccess, nil
+}
 
 type stateML struct {
 	version      int64
@@ -155,6 +170,15 @@ func post(t *testing.T, handler http.Handler, path, body, key string) *httptest.
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
 	return response
+}
+
+func TestChatGenerationKeepsFeedAuthorizationWhenScopedKeyIsConfigured(t *testing.T) {
+	biReader, mlReader := newChatBI(), newStateML(4)
+	handler := NewWithStoreAndTokens(biReader, mlReader, newHandlerStore(), 1<<20, defaultMaxHistoryBytes, defaultStoreTimeout, 3*time.Minute, "", testBIChatKey)
+	response := post(t, handler, "/v1/chat", `{"company_id":"`+chatCompanyID+`","message":"hello"}`, chatKey)
+	if response.Code != http.StatusOK || biReader.feedCalls != 1 || biReader.chatAccessCalls != 0 {
+		t.Fatalf("chat generation authorization changed: status=%d feed=%d access=%d body=%s", response.Code, biReader.feedCalls, biReader.chatAccessCalls, response.Body.String())
+	}
 }
 
 func TestChatStrictInputValidationStopsBeforeBI(t *testing.T) {
