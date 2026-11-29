@@ -46,7 +46,7 @@ func (h *Handler) defaultConversation(w http.ResponseWriter, r *http.Request) {
 	if _, ok := h.readJSONBody(w, r, []string{"company_id"}, &input); !ok {
 		return
 	}
-	auth, fail := h.application.Authorize(r.Context(), tokenFrom(r.Context()), input.CompanyID, requestIDFrom(r.Context()))
+	auth, fail := h.application.AuthorizeConversation(r.Context(), tokenFrom(r.Context()), input.CompanyID, requestIDFrom(r.Context()))
 	if fail != nil {
 		h.writeAppFailure(w, fail, requestIDFrom(r.Context()))
 		return
@@ -90,7 +90,7 @@ func (h *Handler) conversationTimeline(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	auth, fail := h.application.Authorize(r.Context(), tokenFrom(r.Context()), companyID, requestIDFrom(r.Context()))
+	auth, fail := h.application.AuthorizeConversation(r.Context(), tokenFrom(r.Context()), companyID, requestIDFrom(r.Context()))
 	if fail != nil {
 		h.writeAppFailure(w, fail, requestIDFrom(r.Context()))
 		return

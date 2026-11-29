@@ -26,12 +26,19 @@ const (
 )
 
 type Service struct {
-	bi bi.Reader
-	ml ml.Reader
+	bi              bi.Reader
+	chatAccess      bi.ChatAccessReader
+	chatAccessToken string
+	ml              ml.Reader
 }
 
 func New(biReader bi.Reader, mlReader ml.Reader) *Service {
-	return &Service{bi: biReader, ml: mlReader}
+	return NewWithChatAccess(biReader, mlReader, "")
+}
+
+func NewWithChatAccess(biReader bi.Reader, mlReader ml.Reader, chatAccessToken string) *Service {
+	chatAccess, _ := biReader.(bi.ChatAccessReader)
+	return &Service{bi: biReader, chatAccess: chatAccess, chatAccessToken: chatAccessToken, ml: mlReader}
 }
 
 type Authorization struct {
@@ -90,6 +97,7 @@ type provenance struct {
 	MLCardVersion           *int64  `json:"ml_card_version,omitempty"`
 	MLCardVersionBefore     *int64  `json:"ml_card_version_before,omitempty"`
 	MLCardVersionAfter      *int64  `json:"ml_card_version_after,omitempty"`
+	CardVersionAdvanced     bool    `json:"card_version_advanced,omitempty"`
 	CheckedAt               string  `json:"checked_at"`
 	ExactSnapshotGuaranteed bool    `json:"exact_snapshot_guaranteed"`
 	BISyncStatus            string  `json:"bi_sync_status"`
@@ -97,18 +105,19 @@ type provenance struct {
 }
 
 type preflight struct {
-	baseContextVersion string
-	companyExternalID  string
-	biRevision         *int
-	biCardID           *string
-	mlContextVersion   string
-	mlCompanyID        string
-	mlProfileID        string
-	mlCardVersion      *int64
-	mlCardID           *string
-	mlCardEventID      *string
-	mlCardContext      string
-	cardJSON           json.RawMessage
+	baseContextVersion  string
+	companyExternalID   string
+	biRevision          *int
+	biCardID            *string
+	mlContextVersion    string
+	mlCompanyID         string
+	mlProfileID         string
+	mlCardVersion       *int64
+	mlCardID            *string
+	mlCardEventID       *string
+	mlCardContext       string
+	cardVersionAdvanced bool
+	cardJSON            json.RawMessage
 }
 
 // Authorize asks BI to apply its own Account JWT and membership checks before
@@ -135,6 +144,36 @@ func (s *Service) Authorize(ctx context.Context, token, companyID, requestID str
 	return &Authorization{CompanyID: canonicalCompany, UserID: userID, Role: feed.Data.Role, token: token, feed: feed}, nil
 }
 
+// AuthorizeConversation uses BI's scoped chat-access endpoint when configured.
+// An empty scoped key preserves the feed-based path for compatible rollouts.
+func (s *Service) AuthorizeConversation(ctx context.Context, token, companyID, requestID string) (*Authorization, *Failure) {
+	if s.chatAccessToken == "" {
+		return s.Authorize(ctx, token, companyID, requestID)
+	}
+	canonicalCompany, ok := parseUUID(companyID)
+	if !ok {
+		return nil, failure(http.StatusBadRequest, "invalid_company_id", "company_id must be a UUID.")
+	}
+	subject, ok := jwtSubject(token)
+	if !ok {
+		return nil, failure(http.StatusUnauthorized, "invalid_identity_token", "The authorized Bearer token has no valid UUID subject.")
+	}
+	if s.chatAccess == nil {
+		return nil, failure(http.StatusBadGateway, "upstream_failure", "The business data service is unavailable.")
+	}
+	access, err := s.chatAccess.ChatAccess(ctx, token, s.chatAccessToken, canonicalCompany, requestID)
+	if err != nil {
+		return nil, biFailure(err)
+	}
+	responseCompany, companyOK := parseUUID(access.CompanyID)
+	responseUser, userOK := parseUUID(access.UserID)
+	subjectID, subjectOK := parseUUID(subject)
+	if !companyOK || responseCompany != canonicalCompany || !userOK || !subjectOK || responseUser != subjectID || !validTrustedRole(access.Role) {
+		return nil, failure(http.StatusBadGateway, "bi_authz_contract_error", "The business data service returned an identity that does not match the authorization request.")
+	}
+	return &Authorization{CompanyID: canonicalCompany, UserID: subject, Role: access.Role, token: token}, nil
+}
+
 // AuthorizeCard revalidates the selected BI resource before idempotency lookup.
 // The returned card is reused by a new execution; replay hits do no ML reads.
 func (s *Service) AuthorizeCard(ctx context.Context, auth *Authorization, cardID string, revision *int64, requestID string) *Failure {
@@ -158,7 +197,7 @@ func (s *Service) Chat(ctx context.Context, auth *Authorization, request ChatReq
 		return failed(fail, false)
 	}
 
-	state, fail := s.preflight(ctx, auth, request.CardID, request.Revision, request.ContextVersion, requestID)
+	state, fail := s.preflight(ctx, auth, request.CardID, request.Revision, request.ContextVersion, true, requestID)
 	if fail != nil {
 		return failed(fail, false)
 	}
@@ -206,7 +245,7 @@ func (s *Service) Reanalyze(ctx context.Context, auth *Authorization, cardID str
 	if fail := ValidateReanalyzeRequest(cardID, request); fail != nil {
 		return failed(fail, false)
 	}
-	state, fail := s.preflight(ctx, auth, &cardID, &request.Revision, request.ContextVersion, requestID)
+	state, fail := s.preflight(ctx, auth, &cardID, &request.Revision, request.ContextVersion, false, requestID)
 	if fail != nil {
 		return failed(fail, false)
 	}
@@ -352,7 +391,7 @@ func ValidateReanalyzeRequest(cardID string, request ReanalyzeRequest) *Failure 
 	return nil
 }
 
-func (s *Service) preflight(ctx context.Context, auth *Authorization, cardID *string, revision *int64, expectedContext *string, requestID string) (*preflight, *Failure) {
+func (s *Service) preflight(ctx context.Context, auth *Authorization, cardID *string, revision *int64, expectedContext *string, allowNewerMLCard bool, requestID string) (*preflight, *Failure) {
 	var sourceCard *bi.ImpactCard
 	if cardID != nil {
 		if auth.card != nil && auth.cardID == *cardID && equalRevision(auth.cardQueryRevision, revision) {
@@ -456,17 +495,68 @@ func (s *Service) preflight(ctx context.Context, auth *Authorization, cardID *st
 	archived := isArchivedCompany(nativeCard.CompanyID, externalID)
 	currentContext, contextOK := nativeContextVersion(mlCard, archived)
 	currentEvent, eventOK := stringField(mlCard, "event_id")
-	if !idOK || currentID != nativeCard.ID || !companyOK || currentCompany != nativeCard.CompanyID || !versionOK || currentVersion != nativeCard.Version ||
-		!contextOK || currentContext != nativeCard.ContextVersion || (!archived && currentContext != mlVersion) ||
-		!eventOK || currentEvent == "" {
+	if !idOK || currentID != nativeCard.ID || !companyOK || currentCompany != nativeCard.CompanyID || !versionOK ||
+		!contextOK || !eventOK || currentEvent == "" {
+		return nil, failure(http.StatusConflict, "ml_card_conflict", "The current ML card is missing or stale relative to BI and company context.")
+	}
+	sameVersion := currentVersion == nativeCard.Version
+	versionAdvanced := currentVersion > nativeCard.Version
+	if !sameVersion && (!allowNewerMLCard || !versionAdvanced || !sameAuthorizedCardEvent(sourceCard, currentEvent)) {
+		return nil, failure(http.StatusConflict, "ml_card_conflict", "The current ML card is missing or stale relative to BI and company context.")
+	}
+	contextMatches := false
+	if sameVersion {
+		contextMatches = currentContext == nativeCard.ContextVersion && (archived || currentContext == mlVersion)
+	} else if archived {
+		// Archive references can retain historical contexts, so they may only
+		// advance within the exact context already authorized by BI.
+		contextMatches = currentContext == nativeCard.ContextVersion
+	} else {
+		// For account cards, cardFromBI has already verified that the BI
+		// reference uses this base context. A newer ML version may have moved
+		// to a later effective override under the same base.
+		contextMatches = currentContext == mlVersion && effectiveContextAtOrBefore(nativeCard.ContextVersion, mlVersion, baseVersion)
+	}
+	if !contextMatches {
 		return nil, failure(http.StatusConflict, "ml_card_conflict", "The current ML card is missing or stale relative to BI and company context.")
 	}
 	state.mlCardID = &nativeCard.ID
-	state.mlCardVersion = &nativeCard.Version
+	state.mlCardVersion = &currentVersion
 	state.mlCardEventID = &currentEvent
 	state.mlCardContext = currentContext
+	state.cardVersionAdvanced = versionAdvanced
 	state.cardJSON = append(json.RawMessage(nil), mlCardJSON...)
 	return state, nil
+}
+
+// sameAuthorizedCardEvent allows a newer ML version to satisfy an older BI
+// reference only when it still represents the BI-authorized news item. The
+// nested ML event, when present, provides a second consistency check.
+func sameAuthorizedCardEvent(sourceCard *bi.ImpactCard, currentEvent string) bool {
+	authorizedEvent, ok := parseNewsID(sourceCard.NewsID)
+	if !ok {
+		return false
+	}
+	currentEventID, ok := parseNewsID(currentEvent)
+	if !ok || currentEventID != authorizedEvent {
+		return false
+	}
+
+	reference, err := strictJSONObject(sourceCard.MLCard)
+	if err != nil {
+		return false
+	}
+	if originalRaw, exists := reference["event_id"]; exists && !isNullJSON(originalRaw) {
+		var originalEvent string
+		if json.Unmarshal(originalRaw, &originalEvent) != nil || originalEvent == "" {
+			return false
+		}
+		originalEventID, ok := parseNewsID(originalEvent)
+		if !ok || originalEventID != authorizedEvent {
+			return false
+		}
+	}
+	return true
 }
 
 type nativeCardRef struct {
@@ -574,6 +664,22 @@ func validEffectiveContextVersion(value, baseVersion string) bool {
 	return err == nil && version > 0 && strconv.FormatInt(version, 10) == versionText
 }
 
+func effectiveContextAtOrBefore(reference, current, baseVersion string) bool {
+	version := func(value string) (int64, bool) {
+		if value == baseVersion {
+			return 0, true
+		}
+		if !validEffectiveContextVersion(value, baseVersion) {
+			return 0, false
+		}
+		number, err := strconv.ParseInt(strings.TrimPrefix(value, baseVersion+"|u"), 10, 64)
+		return number, err == nil
+	}
+	referenceVersion, referenceOK := version(reference)
+	currentVersion, currentOK := version(current)
+	return referenceOK && currentOK && referenceVersion <= currentVersion
+}
+
 func makeProvenance(auth *Authorization, state *preflight, before, after *int64) provenance {
 	var nativeVersion *int64
 	if after == nil {
@@ -589,6 +695,7 @@ func makeProvenance(auth *Authorization, state *preflight, before, after *int64)
 		MLCardVersion:           nativeVersion,
 		MLCardVersionBefore:     before,
 		MLCardVersionAfter:      after,
+		CardVersionAdvanced:     state.cardVersionAdvanced,
 		CheckedAt:               time.Now().UTC().Format(time.RFC3339Nano),
 		ExactSnapshotGuaranteed: false,
 		BISyncStatus:            biSyncNotRequested,

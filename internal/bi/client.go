@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Alfa-future-hack-okoAI/Insight-Service/internal/strictjson"
 )
 
 const readyPath = "/ready"
@@ -35,6 +37,12 @@ type Reader interface {
 	Card(context.Context, string, string, *int64, string) (CardResult, error)
 	CompanyContext(context.Context, string, string, string, string) (json.RawMessage, error)
 	Ready(context.Context, string) error
+}
+
+// ChatAccessReader performs the lightweight authorization check used by
+// conversation metadata and history routes.
+type ChatAccessReader interface {
+	ChatAccess(context.Context, string, string, string, string) (ChatAccessResult, error)
 }
 
 // PresentationRefresher is the BI operation used after a confirmed ML mutation.
@@ -108,6 +116,29 @@ func (c *Client) Feed(ctx context.Context, token string, params FeedParams, requ
 		return FeedResult{}, &UpstreamError{Kind: ErrorInvalidJSON}
 	}
 	return FeedResult{Data: view, Raw: raw}, nil
+}
+
+// ChatAccess asks BI to validate the Account JWT and membership with the
+// separately scoped internal key, returning only the owner tuple required by
+// conversation storage.
+func (c *Client) ChatAccess(ctx context.Context, token, serviceKey, companyID, requestID string) (ChatAccessResult, error) {
+	request, err := c.newRequest(ctx, http.MethodGet, token, []string{"internal", "v1", "companies", companyID, "chat-access"}, nil, requestID)
+	if err != nil {
+		return ChatAccessResult{}, err
+	}
+	request.Header.Set("X-Service-Key", serviceKey)
+	raw, err := c.doJSON(request)
+	if err != nil {
+		return ChatAccessResult{}, err
+	}
+	if _, err := strictjson.Object(raw); err != nil {
+		return ChatAccessResult{}, &UpstreamError{Kind: ErrorInvalidJSON}
+	}
+	var result ChatAccessResult
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return ChatAccessResult{}, &UpstreamError{Kind: ErrorInvalidJSON}
+	}
+	return result, nil
 }
 
 func (c *Client) Card(ctx context.Context, token, cardID string, revision *int64, requestID string) (CardResult, error) {
@@ -200,6 +231,10 @@ func (c *Client) getJSON(ctx context.Context, token string, pathSegments []strin
 	if err != nil {
 		return nil, err
 	}
+	return c.doJSON(request)
+}
+
+func (c *Client) doJSON(request *http.Request) (json.RawMessage, error) {
 	response, err := c.http.Do(request)
 	if err != nil {
 		return nil, &UpstreamError{Kind: ErrorNetwork}

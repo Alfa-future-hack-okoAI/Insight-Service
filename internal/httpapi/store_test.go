@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sort"
 	"sync"
 	"time"
@@ -13,14 +14,18 @@ import (
 // handlerStore is intentionally test-only. Production wiring requires the
 // PostgreSQL implementation and has no in-memory fallback.
 type handlerStore struct {
-	mu            sync.Mutex
-	conversations map[string]conversation.Metadata
-	owners        map[string]conversation.Owner
-	turns         map[string][]conversation.Turn
-	operations    map[string]handlerOperation
-	defaults      map[conversation.Owner]string
-	digests       map[string]handlerDigestRelease
-	nextSequence  map[string]int64
+	mu                sync.Mutex
+	defaultCalls      int
+	timelineCalls     int
+	historyCalls      int
+	conversations     map[string]conversation.Metadata
+	owners            map[string]conversation.Owner
+	turns             map[string][]conversation.Turn
+	operations        map[string]handlerOperation
+	defaults          map[conversation.Owner]string
+	digests           map[string]handlerDigestRelease
+	nextSequence      map[string]int64
+	priorHistoryCalls int
 }
 
 type handlerOperation struct {
@@ -56,6 +61,7 @@ func (s *handlerStore) Ping(context.Context) error { return nil }
 func (s *handlerStore) GetOrCreateDefault(_ context.Context, owner conversation.Owner) (conversation.Metadata, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.defaultCalls++
 	return s.getOrCreateDefaultLocked(owner)
 }
 
@@ -114,6 +120,7 @@ func (s *handlerStore) ReleaseDigest(_ context.Context, request conversation.Dig
 func (s *handlerStore) Timeline(_ context.Context, id string, owner conversation.Owner, query conversation.TimelineQuery) (conversation.TimelinePage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.timelineCalls++
 	if _, found := s.conversations[id]; !found || s.owners[id] != owner {
 		return conversation.TimelinePage{}, nil
 	}
@@ -222,7 +229,7 @@ func (s *handlerStore) Reserve(_ context.Context, request conversation.Operation
 			return conversation.OperationResult{Disposition: conversation.NotFound}, nil
 		}
 		turns := s.turns[conversationID]
-		sequence := s.nextSequence[conversationID]
+		sequence = s.nextSequence[conversationID]
 		if sequence < 1 {
 			sequence = 1
 		}
@@ -329,6 +336,7 @@ func (s *handlerStore) Get(_ context.Context, id string, owner conversation.Owne
 func (s *handlerStore) History(_ context.Context, id string, owner conversation.Owner, after int64, limit int, _ int64) (conversation.HistoryPage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.historyCalls++
 	item, found := s.conversations[id]
 	if !found || s.owners[id] != owner {
 		return conversation.HistoryPage{}, nil
@@ -345,6 +353,42 @@ func (s *handlerStore) History(_ context.Context, id string, owner conversation.
 		page.NextAfter = &sequence
 	}
 	return page, nil
+}
+
+func (s *handlerStore) PriorChatHistory(_ context.Context, id string, owner conversation.Owner, operationKey string, limit int) ([]conversation.ChatHistoryPair, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.priorHistoryCalls++
+	if limit < 1 || limit > conversation.MaxChatHistoryPairs {
+		return nil, errors.New("invalid chat history limit")
+	}
+	current, found := s.operations[operationKey]
+	if !found || current.kind != conversation.KindChat || current.state != conversation.StatePending || current.conversationID != id || current.owner != owner {
+		return nil, errors.New("reserved chat turn not found")
+	}
+	if s.owners[id] != owner {
+		return nil, errors.New("conversation not found")
+	}
+	pairs := make([]conversation.ChatHistoryPair, 0, limit)
+	for _, turn := range s.turns[id] {
+		if turn.Sequence >= current.sequence || turn.Status != "completed" || len(turn.Response) == 0 {
+			continue
+		}
+		var response struct {
+			Content *string `json:"content"`
+		}
+		if err := json.Unmarshal(turn.Response, &response); err != nil {
+			return nil, err
+		}
+		if response.Content == nil {
+			continue
+		}
+		pairs = append(pairs, conversation.ChatHistoryPair{UserMessage: turn.Message, AssistantMessage: *response.Content})
+	}
+	if len(pairs) > limit {
+		pairs = pairs[len(pairs)-limit:]
+	}
+	return pairs, nil
 }
 
 func (s *handlerStore) existing(key string, owner conversation.Owner, digest string, kind conversation.Kind) (conversation.OperationResult, bool) {

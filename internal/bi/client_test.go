@@ -82,6 +82,65 @@ func TestFeedUsesAllowlistedQueryAndReturnsCompleteSourceJSON(t *testing.T) {
 	}
 }
 
+func TestChatAccessUsesScopedInternalEndpointAndOriginalBearer(t *testing.T) {
+	var gotRequest *http.Request
+	client := testClient(t, 1024, func(request *http.Request) (*http.Response, error) {
+		gotRequest = request
+		return response(request, http.StatusOK, `{"company_id":"00000000-0000-4000-8000-000000000001","user_id":"00000000-0000-4000-8000-000000000002","role":"финансовый директор"}`, nil), nil
+	})
+	got, err := client.ChatAccess(context.Background(), "original.jwt.token", "scoped-bi-chat-access-test-key", "00000000-0000-4000-8000-000000000001", "request-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.CompanyID != "00000000-0000-4000-8000-000000000001" || got.UserID != "00000000-0000-4000-8000-000000000002" || got.Role != "финансовый директор" {
+		t.Fatalf("unexpected chat-access identity: %+v", got)
+	}
+	if gotRequest.Method != http.MethodGet || gotRequest.URL.EscapedPath() != "/internal/v1/companies/00000000-0000-4000-8000-000000000001/chat-access" || gotRequest.URL.RawQuery != "" || gotRequest.Body != nil {
+		t.Fatalf("unexpected chat-access target: %s %s", gotRequest.Method, gotRequest.URL)
+	}
+	if gotRequest.Header.Get("Authorization") != "Bearer original.jwt.token" || gotRequest.Header.Get("X-Service-Key") != "scoped-bi-chat-access-test-key" || gotRequest.Header.Get("Accept") != "application/json" || gotRequest.Header.Get("X-Request-ID") != "request-1" {
+		t.Fatalf("chat-access request is missing required headers: %#v", gotRequest.Header)
+	}
+	for _, forbidden := range []string{"X-User-Role", "X-Role", "Cookie"} {
+		if gotRequest.Header.Get(forbidden) != "" {
+			t.Fatalf("unexpected forwarded header %q", forbidden)
+		}
+	}
+}
+
+func TestChatAccessRejectsRedirectDuplicateFieldsAndOversizedResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		body    string
+		maxSize int64
+		kind    ErrorKind
+	}{
+		{name: "redirect", status: http.StatusTemporaryRedirect, kind: ErrorRedirect},
+		{name: "duplicate field", status: http.StatusOK, body: `{"company_id":"a","company_id":"b"}`, kind: ErrorInvalidJSON},
+		{name: "oversized", status: http.StatusOK, body: `{"payload":"too-large"}`, maxSize: 8, kind: ErrorTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := tc.body
+			if tc.status == http.StatusTemporaryRedirect {
+				body = ""
+			}
+			maxSize := tc.maxSize
+			if maxSize < 1 {
+				maxSize = 1024
+			}
+			client := testClient(t, maxSize, func(request *http.Request) (*http.Response, error) {
+				return response(request, tc.status, body, http.Header{"Location": []string{"http://elsewhere.local/redirect"}}), nil
+			})
+			_, err := client.ChatAccess(context.Background(), "token", "scoped-bi-chat-access-test-key", "00000000-0000-4000-8000-000000000001", "request-1")
+			var upstreamErr *UpstreamError
+			if !errors.As(err, &upstreamErr) || upstreamErr.Kind != tc.kind {
+				t.Fatalf("ChatAccess() error = %#v, want kind %q", err, tc.kind)
+			}
+		})
+	}
+}
+
 func TestClientRejectsOversizedJSON(t *testing.T) {
 	client := testClient(t, 8, func(request *http.Request) (*http.Response, error) {
 		return response(request, http.StatusOK, `{"payload":"too-large"}`, nil), nil

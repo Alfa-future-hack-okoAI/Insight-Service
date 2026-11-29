@@ -65,6 +65,10 @@ func NewWithStore(reader bi.Reader, model ml.Reader, persistence conversation.Co
 }
 
 func NewWithStoreAndDigestToken(reader bi.Reader, model ml.Reader, persistence conversation.ConversationStore, maxJSONBytes, maxHistoryBytes int64, dbTimeout, operationDeadline time.Duration, digestServiceToken string) *Handler {
+	return NewWithStoreAndTokens(reader, model, persistence, maxJSONBytes, maxHistoryBytes, dbTimeout, operationDeadline, digestServiceToken, "")
+}
+
+func NewWithStoreAndTokens(reader bi.Reader, model ml.Reader, persistence conversation.ConversationStore, maxJSONBytes, maxHistoryBytes int64, dbTimeout, operationDeadline time.Duration, digestServiceToken, chatAccessToken string) *Handler {
 	if maxJSONBytes < 1 {
 		maxJSONBytes = defaultMaxRequestJSONBytes
 	}
@@ -78,7 +82,7 @@ func NewWithStoreAndDigestToken(reader bi.Reader, model ml.Reader, persistence c
 		operationDeadline = 3 * time.Minute
 	}
 	h := &Handler{
-		bi: reader, ml: model, application: app.New(reader, model), store: persistence,
+		bi: reader, ml: model, application: app.NewWithChatAccess(reader, model, chatAccessToken), store: persistence,
 		maxJSONBytes: maxJSONBytes, maxHistoryBytes: maxHistoryBytes, dbTimeout: dbTimeout,
 		operationDeadline: operationDeadline, operationWait: defaultOperationWait, digestServiceToken: digestServiceToken,
 		mux: http.NewServeMux(),
@@ -269,6 +273,16 @@ func (h *Handler) chat(w http.ResponseWriter, r *http.Request) {
 	}
 	if h.writeOperationDisposition(w, reserved, requestIDFrom(r.Context())) {
 		return
+	}
+	if input.History == nil {
+		ctx, cancel := h.storeContext(r.Context())
+		pairs, historyErr := h.store.PriorChatHistory(ctx, reserved.ConversationID, owner, key, conversation.MaxChatHistoryPairs)
+		cancel()
+		if historyErr != nil {
+			h.abortAndWrite(w, key, reserved, owner, digest, conversation.KindChat, h.storageFailureResponse(requestIDFrom(r.Context())), requestIDFrom(r.Context()))
+			return
+		}
+		input.History = mlHistoryFromPairs(pairs)
 	}
 	result := h.application.Chat(r.Context(), auth, input, requestIDFrom(r.Context()))
 	response, cache := h.encodeAppResult(result, requestIDFrom(r.Context()))
@@ -491,7 +505,7 @@ func (h *Handler) conversationHistory(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	auth, fail := h.application.Authorize(r.Context(), tokenFrom(r.Context()), companyID, requestIDFrom(r.Context()))
+	auth, fail := h.application.AuthorizeConversation(r.Context(), tokenFrom(r.Context()), companyID, requestIDFrom(r.Context()))
 	if fail != nil {
 		h.writeAppFailure(w, fail, requestIDFrom(r.Context()))
 		return
@@ -606,7 +620,36 @@ func (h *Handler) abortAndWrite(w http.ResponseWriter, key string, reserved conv
 }
 
 func (h *Handler) writeStorageFailure(w http.ResponseWriter, requestID string) {
-	writeError(w, http.StatusServiceUnavailable, "storage_unavailable", "Conversation storage is unavailable.", requestID)
+	h.writeEncodedResponse(w, h.storageFailureResponse(requestID), requestID)
+}
+
+func (h *Handler) storageFailureResponse(requestID string) conversation.Response {
+	body, err := marshalJSONNoEscape(errorResponse{Error: apiError{Code: "storage_unavailable", Message: "Conversation storage is unavailable.", RequestID: requestID}})
+	if err != nil {
+		body = []byte(`{"error":{"code":"storage_unavailable","message":"Conversation storage is unavailable."}}`)
+	}
+	return conversation.Response{Status: http.StatusServiceUnavailable, Body: body}
+}
+
+func mlHistoryFromPairs(pairs []conversation.ChatHistoryPair) *[]ml.ChatTurn {
+	if len(pairs) > conversation.MaxChatHistoryPairs {
+		pairs = pairs[len(pairs)-conversation.MaxChatHistoryPairs:]
+	}
+	turns := make([]ml.ChatTurn, 0, len(pairs)*2)
+	for _, pair := range pairs {
+		turns = append(turns,
+			ml.ChatTurn{Role: "user", Content: trimHistoryMessage(pair.UserMessage)},
+			ml.ChatTurn{Role: "assistant", Content: trimHistoryMessage(pair.AssistantMessage)},
+		)
+	}
+	return &turns
+}
+
+func trimHistoryMessage(message string) string {
+	if utf8.RuneCountInString(message) <= 4000 {
+		return message
+	}
+	return string([]rune(message)[:4000])
 }
 
 func (h *Handler) pendingResponse(code, message, requestID string) conversation.Response {
@@ -1042,7 +1085,7 @@ func marshalJSONNoEscape(value any) ([]byte, error) {
 
 const openAPIDocument = `{
   "openapi": "3.0.3",
-  "info": {"title": "Insight-Service", "version": "0.3.0", "description": "Authorized BI reads, durable conversation history, and stateless per-turn chat/reanalysis through the pinned ML API. Conversations are stored in Insight PostgreSQL. Chat can forward the prior turns supplied in history."},
+  "info": {"title": "Insight-Service", "version": "0.3.0", "description": "Authorized BI reads, durable conversation history, and stateless per-turn chat/reanalysis through the pinned ML API. Conversations are stored in Insight PostgreSQL. Chat forwards explicit client history as supplied; when history is omitted, Insight sends up to 10 completed user/assistant pairs from the same owned conversation before the current reserved turn."},
   "paths": {
     "/healthz": {"get": {"summary": "Liveness", "responses": {"200": {"description": "Service process is alive"}}}},
     "/readyz": {"get": {"summary": "Readiness", "responses": {"200": {"description": "Database ping and BI/ML metadata probes succeeded"}, "503": {"description": "Storage or an upstream is unavailable"}}}},
@@ -1121,7 +1164,7 @@ const openAPIDocument = `{
     "/v1/conversations/{conversation_id}/history": {
       "get": {
         "summary": "Read a bounded page of conversation turns",
-        "description": "History is durable in Insight PostgreSQL, owner-scoped, and not passed to ML. Expired abandoned turns are lazily marked outcome_unknown without re-execution. A response stays within the configured byte bound; an oversized single turn returns 413.",
+        "description": "History is durable in Insight PostgreSQL and owner-scoped. When chat history is omitted, chat derives up to 10 completed user/assistant pairs from the same conversation before the reserved turn and sends them to ML; pending and unknown turns are excluded. Expired abandoned turns are lazily marked outcome_unknown without re-execution. A response stays within the configured byte bound; an oversized single turn returns 413.",
         "security": [{"BearerAuth": []}],
         "parameters": [{"name": "conversation_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}, {"name": "company_id", "in": "query", "required": true, "schema": {"type": "string", "format": "uuid"}}, {"name": "after_sequence", "in": "query", "schema": {"type": "integer", "minimum": 0}}, {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}}],
         "responses": {"200": {"description": "Ordered turn page", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/HistoryPage"}}}}, "401": {"description": "Bearer required"}, "403": {"description": "BI denied current membership"}, "404": {"description": "Conversation is missing or not owned by current BI identity/role"}, "413": {"description": "One stored turn exceeds the configured page byte limit"}, "503": {"description": "Conversation storage unavailable"}}
@@ -1149,7 +1192,7 @@ const openAPIDocument = `{
     "/v1/chat": {
       "post": {
         "summary": "Answer a question using the current authorized company context and optional card",
-        "description": "BI revalidates membership and any selected conversation/card before the durable idempotency lookup. The message and optional history and event context are sent to ML. The conversation ID stays in Insight. Storage does not make ML execution distributed exactly-once.",
+        "description": "BI revalidates membership and any selected conversation/card before the durable idempotency lookup. Explicit client history, including an empty array, is preserved. When history is omitted, Insight sends up to 10 completed user/assistant pairs from this owned conversation before the newly reserved turn; a new or empty conversation sends an explicit empty array. Pending, unknown, digest, and later turns are excluded, and each stored message is limited to 4000 Unicode characters. The conversation ID stays in Insight. Storage does not make ML execution distributed exactly-once.",
         "security": [{"BearerAuth": []}],
         "parameters": [{"$ref": "#/components/parameters/IdempotencyKey"}],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ChatRequest"}}}},
@@ -1187,10 +1230,10 @@ const openAPIDocument = `{
       "TimelinePage": {"type": "object", "required": ["items", "nextCursor", "previousCursor", "hasMoreNewer"], "properties": {"items": {"type": "array", "items": {"$ref": "#/components/schemas/TimelineItem"}}, "nextCursor": {"type": "string"}, "previousCursor": {"type": "string", "nullable": true}, "hasMoreNewer": {"type": "boolean"}}},
       "DigestReleaseRequest": {"type": "object", "additionalProperties": false, "required": ["company_id", "user_id", "role", "digest"], "properties": {"company_id": {"type": "string", "format": "uuid"}, "user_id": {"type": "string", "format": "uuid"}, "role": {"type": "string"}, "digest": {"type": "object", "additionalProperties": true}}},
       "DigestReleaseResult": {"type": "object", "required": ["conversation_id", "sequence", "messageId"], "properties": {"conversation_id": {"type": "string", "format": "uuid"}, "sequence": {"type": "integer", "minimum": 1}, "messageId": {"type": "string", "format": "uuid"}}},
-      "ChatRequest": {"type": "object", "additionalProperties": false, "required": ["company_id", "message"], "properties": {"company_id": {"type": "string", "format": "uuid"}, "message": {"type": "string", "minLength": 1, "maxLength": 8000}, "card_id": {"type": "string", "minLength": 1, "maxLength": 250}, "revision": {"type": "integer", "minimum": 1, "description": "Allowed only when card_id is provided."}, "context_version": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}, "conversation_id": {"type": "string", "format": "uuid", "description": "Optional owned conversation to append to. Omit to create a new conversation for this turn."}, "context_feed_item_id": {"type": "string", "description": "News item UUID (with or without hyphens). Must match the event of any selected card."}, "history": {"type": "array", "maxItems": 20, "description": "Previous turns in chronological order. Send an empty array to start without context.", "items": {"$ref": "#/components/schemas/ChatTurn"}}}},
+      "ChatRequest": {"type": "object", "additionalProperties": false, "required": ["company_id", "message"], "properties": {"company_id": {"type": "string", "format": "uuid"}, "message": {"type": "string", "minLength": 1, "maxLength": 8000}, "card_id": {"type": "string", "minLength": 1, "maxLength": 250}, "revision": {"type": "integer", "minimum": 1, "description": "Allowed only when card_id is provided."}, "context_version": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}, "conversation_id": {"type": "string", "format": "uuid", "description": "Optional owned conversation to append to. Omit to create a new conversation for this turn."}, "context_feed_item_id": {"type": "string", "description": "News item UUID (with or without hyphens). Must match the event of any selected card."}, "history": {"type": "array", "maxItems": 20, "description": "Optional ML history in chronological order. If omitted, Insight derives up to 20 messages from the same owned conversation. An explicit empty array means no prior context. Each message has at most 4000 Unicode characters.", "items": {"$ref": "#/components/schemas/ChatTurn"}}}},
       "ChatTurn": {"type": "object", "additionalProperties": false, "required": ["role", "content"], "properties": {"role": {"type": "string", "enum": ["user", "assistant"]}, "content": {"type": "string", "maxLength": 4000}}},
       "ReanalyzeRequest": {"type": "object", "additionalProperties": false, "required": ["company_id", "revision"], "properties": {"company_id": {"type": "string", "format": "uuid"}, "revision": {"type": "integer", "minimum": 1}, "context_version": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}, "instruction": {"type": "string", "minLength": 1, "maxLength": 4000}}},
-      "Provenance": {"type": "object", "required": ["company_id", "company_external_id", "bi_context_version", "ml_context_version", "checked_at", "exact_snapshot_guaranteed", "bi_sync_status"], "properties": {"company_id": {"type": "string", "format": "uuid"}, "company_external_id": {"type": "string"}, "bi_context_version": {"type": "string"}, "bi_revision": {"type": "integer"}, "bi_card_id": {"type": "string"}, "ml_context_version": {"type": "string"}, "ml_card_version": {"type": "integer"}, "ml_card_version_before": {"type": "integer"}, "ml_card_version_after": {"type": "integer"}, "checked_at": {"type": "string", "format": "date-time"}, "exact_snapshot_guaranteed": {"type": "boolean", "enum": [false]}, "bi_sync_status": {"type": "string", "enum": ["not_requested", "pending", "synced"]}, "bi_revision_unchanged": {"type": "boolean"}}},
+      "Provenance": {"type": "object", "required": ["company_id", "company_external_id", "bi_context_version", "ml_context_version", "checked_at", "exact_snapshot_guaranteed", "bi_sync_status"], "properties": {"company_id": {"type": "string", "format": "uuid"}, "company_external_id": {"type": "string"}, "bi_context_version": {"type": "string"}, "bi_revision": {"type": "integer"}, "bi_card_id": {"type": "string"}, "ml_context_version": {"type": "string"}, "ml_card_version": {"type": "integer"}, "ml_card_version_before": {"type": "integer"}, "ml_card_version_after": {"type": "integer"}, "card_version_advanced": {"type": "boolean", "description": "True when chat advanced the ML card version while keeping the same event."}, "checked_at": {"type": "string", "format": "date-time"}, "exact_snapshot_guaranteed": {"type": "boolean", "enum": [false]}, "bi_sync_status": {"type": "string", "enum": ["not_requested", "pending", "synced"]}, "bi_revision_unchanged": {"type": "boolean"}}},
       "ChatResponse": {"type": "object", "required": ["replyId", "createdAt", "content", "citations", "trace", "provenance", "conversation_id"], "properties": {"replyId": {"type": "string"}, "createdAt": {"type": "string", "format": "date-time"}, "content": {"type": "string"}, "citations": {"type": "array", "items": {"type": "object", "additionalProperties": true}}, "trace": {"type": "object", "additionalProperties": true}, "changes": {"type": "object", "additionalProperties": true, "description": "Changes to the card when the chat attempts a rebuild."}, "provenance": {"$ref": "#/components/schemas/Provenance"}, "presentation_sync": {"type": "string", "enum": ["not_requested", "pending", "synced"]}, "conversation_id": {"type": "string", "format": "uuid"}}, "additionalProperties": true},
       "ReanalyzeResponse": {"type": "object", "required": ["card", "provenance"], "properties": {"card": {"type": "object", "additionalProperties": true}, "changes": {"type": "object", "additionalProperties": true}, "provenance": {"$ref": "#/components/schemas/Provenance"}, "presentation_sync": {"type": "string", "enum": ["not_requested", "pending", "synced"]}}, "additionalProperties": false}
     }

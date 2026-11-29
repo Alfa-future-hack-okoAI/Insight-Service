@@ -58,6 +58,13 @@ type HistoryPage struct {
 	NextAfter    *int64   `json:"next_after_sequence,omitempty"`
 }
 
+type ChatHistoryPair struct {
+	UserMessage      string
+	AssistantMessage string
+}
+
+const MaxChatHistoryPairs = 10
+
 type TimelineTurn struct {
 	IdempotencyKey string          `json:"idempotency_key"`
 	Message        string          `json:"message"`
@@ -181,4 +188,7 @@ type ConversationStore interface {
 	List(context.Context, Owner, Cursor, int) ([]Metadata, bool, error)
 	Get(context.Context, string, Owner) (Metadata, bool, error)
 	History(context.Context, string, Owner, int64, int, int64) (HistoryPage, error)
+	// PriorChatHistory returns at most limit completed pairs before the reserved
+	// turn identified by operationKey, in chronological order.
+	PriorChatHistory(context.Context, string, Owner, string, int) ([]ChatHistoryPair, error)
 }

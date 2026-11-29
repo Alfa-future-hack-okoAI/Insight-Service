@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Alfa-future-hack-okoAI/Insight-Service/internal/app"
 	"github.com/Alfa-future-hack-okoAI/Insight-Service/internal/bi"
@@ -24,20 +26,25 @@ const (
 	chatContext   = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	chatCardID    = "opaque:1"
 	chatKey       = "10000000-0000-4000-8000-000000000001"
+	testBIChatKey = "scoped-bi-chat-access-test-key"
 )
 
 type chatBI struct {
-	feed           bi.FeedResult
-	card           bi.CardResult
-	snapshot       json.RawMessage
-	feedErr        error
-	feedCalls      int
-	cardCalls      int
-	contextCalls   int
-	lastFeedParams bi.FeedParams
-	lastCardID     string
-	lastRevision   *int64
-	lastToken      string
+	feed              bi.FeedResult
+	card              bi.CardResult
+	chatAccess        bi.ChatAccessResult
+	snapshot          json.RawMessage
+	feedErr           error
+	chatAccessErr     error
+	feedCalls         int
+	chatAccessCalls   int
+	cardCalls         int
+	contextCalls      int
+	lastFeedParams    bi.FeedParams
+	lastCardID        string
+	lastRevision      *int64
+	lastToken         string
+	lastChatAccessKey string
 }
 
 func newChatBI() *chatBI {
@@ -48,9 +55,10 @@ func newChatBI() *chatBI {
 	_ = json.Unmarshal(feedRaw, &feedData)
 	_ = json.Unmarshal(cardRaw, &cardData)
 	return &chatBI{
-		feed:     bi.FeedResult{Data: feedData, Raw: feedRaw},
-		card:     bi.CardResult{Data: cardData, Raw: cardRaw},
-		snapshot: json.RawMessage(`{"company":{"id":"` + chatCompanyID + `","external_id":"U_100"}}`),
+		feed:       bi.FeedResult{Data: feedData, Raw: feedRaw},
+		card:       bi.CardResult{Data: cardData, Raw: cardRaw},
+		chatAccess: bi.ChatAccessResult{CompanyID: chatCompanyID, UserID: chatUserID, Role: "финансовый директор"},
+		snapshot:   json.RawMessage(`{"company":{"id":"` + chatCompanyID + `","external_id":"U_100"}}`),
 	}
 }
 
@@ -77,6 +85,15 @@ func (f *chatBI) CompanyContext(_ context.Context, token, companyID, _ string, _
 
 func (f *chatBI) Ready(context.Context, string) error { return nil }
 
+func (f *chatBI) ChatAccess(_ context.Context, token, serviceKey, _ string, _ string) (bi.ChatAccessResult, error) {
+	f.chatAccessCalls++
+	f.lastToken, f.lastChatAccessKey = token, serviceKey
+	if f.chatAccessErr != nil {
+		return bi.ChatAccessResult{}, f.chatAccessErr
+	}
+	return f.chatAccess, nil
+}
+
 type stateML struct {
 	version      int64
 	contextCalls int
@@ -85,6 +102,7 @@ type stateML struct {
 	rebuildCalls int
 	rebuildErr   error
 	chatInput    ml.ChatRequest
+	chatInputs   []ml.ChatRequest
 }
 
 func newStateML(version int64) *stateML { return &stateML{version: version} }
@@ -102,6 +120,12 @@ func (f *stateML) Card(_ context.Context, _ string, _ string) (json.RawMessage, 
 func (f *stateML) Chat(_ context.Context, input ml.ChatRequest, _ string) (json.RawMessage, error) {
 	f.chatCalls++
 	f.chatInput = input
+	if input.History != nil {
+		history := make([]ml.ChatTurn, len(*input.History))
+		copy(history, *input.History)
+		f.chatInput.History = &history
+	}
+	f.chatInputs = append(f.chatInputs, f.chatInput)
 	return json.RawMessage(`{"replyId":"reply-1","createdAt":"2026-10-25T00:00:00Z","content":"готово","citations":[],"trace":{"status":"completed"}}`), nil
 }
 
@@ -146,6 +170,15 @@ func post(t *testing.T, handler http.Handler, path, body, key string) *httptest.
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
 	return response
+}
+
+func TestChatGenerationKeepsFeedAuthorizationWhenScopedKeyIsConfigured(t *testing.T) {
+	biReader, mlReader := newChatBI(), newStateML(4)
+	handler := NewWithStoreAndTokens(biReader, mlReader, newHandlerStore(), 1<<20, defaultMaxHistoryBytes, defaultStoreTimeout, 3*time.Minute, "", testBIChatKey)
+	response := post(t, handler, "/v1/chat", `{"company_id":"`+chatCompanyID+`","message":"hello"}`, chatKey)
+	if response.Code != http.StatusOK || biReader.feedCalls != 1 || biReader.chatAccessCalls != 0 {
+		t.Fatalf("chat generation authorization changed: status=%d feed=%d access=%d body=%s", response.Code, biReader.feedCalls, biReader.chatAccessCalls, response.Body.String())
+	}
 }
 
 func TestChatStrictInputValidationStopsBeforeBI(t *testing.T) {
@@ -217,6 +250,126 @@ func TestChatRequiresExactlyOneBearerAndRejectsHeaderSpoofing(t *testing.T) {
 	if biReader.lastFeedParams.PageSize != 1 || biReader.lastFeedParams.CompanyID != chatCompanyID {
 		t.Fatalf("BI auth feed included unexpected identity fields: %+v", biReader.lastFeedParams)
 	}
+}
+
+func TestChatUsesOnlySameConversationHistoryWhenClientOmitsIt(t *testing.T) {
+	store := newHandlerStore()
+	owner := conversation.Owner{UserID: chatUserID, CompanyID: chatCompanyID, Role: "финансовый директор"}
+	conversationA := "00000000-0000-4000-8000-000000000101"
+	conversationB := "00000000-0000-4000-8000-000000000102"
+	emptyConversation := "00000000-0000-4000-8000-000000000103"
+	store.addConversation(conversationA, owner)
+	store.addConversation(conversationB, owner)
+	store.addConversation(emptyConversation, owner)
+	store.turns[conversationA] = []conversation.Turn{
+		{Sequence: 1, Message: "Вопрос A", Status: "completed", Response: json.RawMessage(`{"content":"Ответ A"}`)},
+		{Sequence: 2, Message: "ожидает", Status: "pending"},
+		{Sequence: 3, Message: "результат неизвестен", Status: "outcome_unknown"},
+	}
+	store.nextSequence[conversationA] = 4
+	store.turns[conversationB] = []conversation.Turn{
+		{Sequence: 1, Message: "Вопрос B", Status: "completed", Response: json.RawMessage(`{"content":"Ответ B"}`)},
+	}
+	store.nextSequence[conversationB] = 2
+	biReader, mlReader := newChatBI(), newStateML(4)
+	handler := NewWithStore(biReader, mlReader, store, 1<<20, defaultMaxHistoryBytes, defaultStoreTimeout, 3*time.Minute)
+
+	request := func(key, conversationID, history string) *httptest.ResponseRecorder {
+		body := `{"company_id":"` + chatCompanyID + `","message":"новый вопрос"`
+		if conversationID != "" {
+			body += `,"conversation_id":"` + conversationID + `"`
+		}
+		if history != "" {
+			body += `,"history":` + history
+		}
+		return post(t, handler, "/v1/chat", body+`}`, key)
+	}
+	assertHistory := func(index int, want []ml.ChatTurn) {
+		t.Helper()
+		if index >= len(mlReader.chatInputs) || mlReader.chatInputs[index].History == nil {
+			t.Fatalf("ML call %d did not receive an explicit history array", index)
+		}
+		if got := *mlReader.chatInputs[index].History; !reflect.DeepEqual(got, want) {
+			t.Fatalf("ML call %d history=%+v, want %+v", index, got, want)
+		}
+	}
+
+	if response := request("10000000-0000-4000-8000-000000000011", conversationA, ""); response.Code != http.StatusOK {
+		t.Fatalf("conversation A chat failed: %d %s", response.Code, response.Body.String())
+	}
+	assertHistory(0, []ml.ChatTurn{{Role: "user", Content: "Вопрос A"}, {Role: "assistant", Content: "Ответ A"}})
+
+	if response := request("10000000-0000-4000-8000-000000000012", conversationB, ""); response.Code != http.StatusOK {
+		t.Fatalf("conversation B chat failed: %d %s", response.Code, response.Body.String())
+	}
+	assertHistory(1, []ml.ChatTurn{{Role: "user", Content: "Вопрос B"}, {Role: "assistant", Content: "Ответ B"}})
+
+	if response := request("10000000-0000-4000-8000-000000000013", conversationA, `[{"role":"user","content":"client-owned"}]`); response.Code != http.StatusOK {
+		t.Fatalf("explicit history chat failed: %d %s", response.Code, response.Body.String())
+	}
+	assertHistory(2, []ml.ChatTurn{{Role: "user", Content: "client-owned"}})
+
+	if response := request("10000000-0000-4000-8000-000000000014", conversationA, "[]"); response.Code != http.StatusOK {
+		t.Fatalf("explicit empty history chat failed: %d %s", response.Code, response.Body.String())
+	}
+	assertHistory(3, []ml.ChatTurn{})
+
+	if response := request("10000000-0000-4000-8000-000000000015", emptyConversation, ""); response.Code != http.StatusOK {
+		t.Fatalf("empty conversation chat failed: %d %s", response.Code, response.Body.String())
+	}
+	assertHistory(4, []ml.ChatTurn{})
+
+	if response := request("10000000-0000-4000-8000-000000000016", "", ""); response.Code != http.StatusOK {
+		t.Fatalf("new conversation chat failed: %d %s", response.Code, response.Body.String())
+	}
+	assertHistory(5, []ml.ChatTurn{})
+	if store.priorHistoryCalls != 4 {
+		t.Fatalf("server history queried %d times, want only four omitted-history requests", store.priorHistoryCalls)
+	}
+}
+
+func TestChatHistoryIsBoundedAndTrimmedByUnicodeCharacters(t *testing.T) {
+	store := newHandlerStore()
+	owner := conversation.Owner{UserID: chatUserID, CompanyID: chatCompanyID, Role: "финансовый директор"}
+	conversationID := "00000000-0000-4000-8000-000000000104"
+	store.addConversation(conversationID, owner)
+	for sequence := int64(1); sequence <= 11; sequence++ {
+		content := strings.Repeat("я", 4001)
+		response, err := json.Marshal(map[string]string{"content": strings.Repeat("😀", 4001)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		store.turns[conversationID] = append(store.turns[conversationID], conversation.Turn{
+			Sequence: sequence, Message: fmt.Sprintf("вопрос-%02d-%s", sequence, content), Status: "completed", Response: response,
+		})
+	}
+	store.nextSequence[conversationID] = 12
+	biReader, mlReader := newChatBI(), newStateML(4)
+	handler := NewWithStore(biReader, mlReader, store, 1<<20, defaultMaxHistoryBytes, defaultStoreTimeout, 3*time.Minute)
+	body := `{"company_id":"` + chatCompanyID + `","message":"current","conversation_id":"` + conversationID + `"}`
+	response := post(t, handler, "/v1/chat", body, "10000000-0000-4000-8000-000000000017")
+	if response.Code != http.StatusOK {
+		t.Fatalf("bounded history chat failed: %d %s", response.Code, response.Body.String())
+	}
+	if mlReader.chatInput.History == nil || len(*mlReader.chatInput.History) != 20 {
+		t.Fatalf("ML received %d messages, want exactly the latest 10 pairs", historyLen(mlReader.chatInput.History))
+	}
+	turns := *mlReader.chatInput.History
+	if !strings.HasPrefix(turns[0].Content, "вопрос-02-") || turns[1].Role != "assistant" {
+		t.Fatalf("history was not limited to the latest pairs in chronological order: first=%+v", turns[:2])
+	}
+	for _, turn := range turns {
+		if utf8.RuneCountInString(turn.Content) != 4000 {
+			t.Errorf("%s content has %d Unicode characters, want 4000", turn.Role, utf8.RuneCountInString(turn.Content))
+		}
+	}
+}
+
+func historyLen(history *[]ml.ChatTurn) int {
+	if history == nil {
+		return 0
+	}
+	return len(*history)
 }
 
 func TestReanalyzeReplayRevalidatesBIThenReturnsOriginalAfterMLVersionChanges(t *testing.T) {
@@ -344,6 +497,21 @@ func TestStorageFailureBeforeReservationPreventsMLCall(t *testing.T) {
 	}
 }
 
+func TestHistoryStorageFailureAbortsBeforeMLAndAllowsSameKeyRetry(t *testing.T) {
+	biReader, mlReader := newChatBI(), newStateML(4)
+	store := &failOncePriorChatHistoryStore{handlerStore: newHandlerStore(), fail: true}
+	handler := NewWithStore(biReader, mlReader, store, 1<<20, defaultMaxHistoryBytes, defaultStoreTimeout, time.Minute)
+	body := `{"company_id":"` + chatCompanyID + `","message":"hello"}`
+	first := post(t, handler, "/v1/chat", body, chatKey)
+	if first.Code != http.StatusServiceUnavailable || mlReader.chatCalls != 0 || len(store.operations) != 0 {
+		t.Fatalf("history failure was not aborted before ML: status=%d calls=%d operations=%d body=%s", first.Code, mlReader.chatCalls, len(store.operations), first.Body.String())
+	}
+	second := post(t, handler, "/v1/chat", body, chatKey)
+	if second.Code != http.StatusOK || mlReader.chatCalls != 1 || mlReader.chatInput.History == nil || len(*mlReader.chatInput.History) != 0 {
+		t.Fatalf("same key could not retry after aborted history read: status=%d calls=%d history=%v body=%s", second.Code, mlReader.chatCalls, mlReader.chatInput.History, second.Body.String())
+	}
+}
+
 func TestStorageFailureAfterMLReturnsUnknownWithoutRetry(t *testing.T) {
 	biReader, mlReader := newChatBI(), newStateML(4)
 	handler := NewWithStore(biReader, mlReader, &finalizationFailureStore{handlerStore: newHandlerStore()}, 1<<20, defaultMaxHistoryBytes, defaultStoreTimeout, time.Minute)
@@ -434,6 +602,19 @@ func (s *reserveFailureStore) Reserve(context.Context, conversation.OperationReq
 }
 
 type finalizationFailureStore struct{ *handlerStore }
+
+type failOncePriorChatHistoryStore struct {
+	*handlerStore
+	fail bool
+}
+
+func (s *failOncePriorChatHistoryStore) PriorChatHistory(ctx context.Context, id string, owner conversation.Owner, operationKey string, limit int) ([]conversation.ChatHistoryPair, error) {
+	if s.fail {
+		s.fail = false
+		return nil, errors.New("synthetic history query failure")
+	}
+	return s.handlerStore.PriorChatHistory(ctx, id, owner, operationKey, limit)
+}
 
 func (s *finalizationFailureStore) Finalize(context.Context, string, string, conversation.Response, conversation.State) (bool, error) {
 	return false, errors.New("synthetic database outage")

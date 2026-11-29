@@ -10,6 +10,7 @@ The [`.env.example`](../.env.example) is for Compose, where PostgreSQL is reache
 
 | Variable | Default | Notes |
 | --- | --- | --- |
+| `BI_CHAT_ACCESS_TOKEN` | empty | Optional BI-scoped key for the conversation default, history, and timeline owner check. Leave empty for feed-based authorization; when set, Insight sends it only to BI's internal chat-access route. Must be 24–1024 printable ASCII bytes without whitespace and must differ from `DIGEST_SERVICE_TOKEN`. |
 | `LISTEN_ADDR` | `:8082` | HTTP listener address. |
 | `DIGEST_SERVICE_TOKEN` | empty | Enables private `X-Service-Key` authentication for BI digest releases; empty disables that route. |
 | `MAX_JSON_BYTES` | `8388608` (8 MiB) | Request/upstream JSON bound; accepted range is 1 byte through 20 MiB. |
